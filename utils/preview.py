@@ -30,6 +30,7 @@ def draw(parts: Parts, title: str = "", width: int = 960, height: int = 300) -> 
     for name, notes in parts:
         for start, length, pitch in notes:
             y = height - (pitch - low + 1) * row
-            pen.rectangle([across(start), y, max(across(start) + 2, across(start + length) - 1), y + max(2, row - 1)],
+            left, right = int(across(start)), int(across(start + length)) - 2  # stops short, so repeated notes don't look like one held note
+            pen.rectangle([left, y, max(left + 1, right), y + max(2, row - 1)],
                           fill=COLORS[name])
     return image

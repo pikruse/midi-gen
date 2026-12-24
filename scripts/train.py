@@ -1,8 +1,10 @@
 import os
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")  # anything the Mac GPU can't do runs on the CPU instead
+os.environ.setdefault("PYTORCH_MPS_LOW_WATERMARK_RATIO", "0.3")  # hand unused GPU memory back early, so training stays around 5 GB
 
 import argparse
+import copy
 import math
 import random
 import sys
@@ -25,7 +27,8 @@ from utils.compose import Plan, write_loops
 from utils.dataset import LoopDataset, SongSampler, collate
 from utils.feel import distance, measure, summarize
 from utils.language import KINDS, PITCH, STACK, Language
-from utils.loops import load_loops
+from utils.loops import load_loops, to_score
+from utils.parts import KEYS
 
 SAMPLE_PARTS = ["bass", "chords", "lead", "counter"]
 
@@ -78,22 +81,28 @@ def fullest_per_song(loops):
     return [max(versions, key=lambda l: len(l.notes())) for versions in songs.values()]
 
 
-def log_samples(wandb, model, language, real, n: int = 24, show: int = 4) -> dict:
-    """Write loops, measure how they feel next to the real songs, and draw a few."""
+def log_samples(wandb, model, language, real, folder: Path, n: int = 24, show: int = 4) -> dict:
+    """Write loops, measure how they feel next to the real songs, and keep a few as MIDIs and drawings."""
     from utils.preview import draw
     rng = random.Random(0)  # the same keys and tempos every time, so checks can be compared
     asks = [(rng.randrange(12), rng.choice([130, 140, 150, 160, 170])) for _ in range(n)]
     plans = [Plan(parts=SAMPLE_PARTS, controls=language.control_tokens(["prod_pk"], [], bpm, key)) for key, bpm in asks]
-    loops = [s.notes(key) for s, (key, _) in zip(write_loops(model, language, plans), asks)]
+    writer = copy.deepcopy(model).to("cpu")  # writes several times faster than a Mac GPU, in a fraction of the memory
+    loops = [s.notes(key) for s, (key, _) in zip(write_loops(writer, language, plans), asks)]
     made = summarize([measure(parts, key) for parts, (key, _) in zip(loops, asks)])
     results = {"feel/distance from your songs": distance(made, real)}
     results |= {f"feel/{name}": mean for name, (mean, _) in made.items()}
+    folder.mkdir(parents=True, exist_ok=True)
+    for i, (parts, (key, bpm)) in enumerate(list(zip(loops, asks))[:show]):
+        path = folder / f"gen_{i + 1} {KEYS[key].split('/')[1]} {bpm}.mid"  # prepare.py skips names like this
+        to_score(parts, bpm).dump_midi(path)
+        if wandb:
+            wandb.save(str(path), base_path=str(folder.parent.parent), policy="now")
     if wandb:
         rows = [[name, round(real[name][0], 3), round(made[name][0], 3)] for name in real if name in made]
         results["feel/table"] = wandb.Table(columns=["measure", "your songs", "model"], data=rows)
         results["samples/piano rolls"] = [wandb.Image(draw(parts, f"loop {i + 1}, {bpm} BPM"))
                                           for i, (parts, (_, bpm)) in enumerate(zip(loops, asks))][:show]
-    model.train()
     return results
 
 
@@ -128,7 +137,10 @@ def train(args):
     print(f"Model parameters: {n_params:,} | vocabulary: {len(language)}")
     print(f"Styles: {', '.join(language.styles) or 'none'} | producers: {', '.join(language.producers) or 'none'}")
 
-    train_data = LoopDataset(train_loops, language)
+    others = load_loops(args.extra_data) if args.extra_data else []
+    if others:
+        print(f"Also learning from {len(others)} loops by other people, from {len({l.song for l in others})} songs")
+    train_data = LoopDataset(train_loops + others, language)
     train_loader = DataLoader(train_data, batch_sampler=SongSampler(train_data, args.batch_size), collate_fn=collate)
     val_data = LoopDataset(sorted(held_out, key=lambda l: len(l.notes())), language, train=False)
     val_loader = DataLoader(val_data, batch_size=args.batch_size, collate_fn=collate)
@@ -158,7 +170,7 @@ def train(args):
         run = wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.run_name,
                          id=resumed.get("wandb_id") if resumed else None, resume="allow" if resumed else None,
                          config={**vars(args), **model.config.to_dict(), "n_params": n_params, "train_loops": len(train_loops),
-                                 "train_songs": n_songs, "held_out_songs": len(held_out)})
+                                 "train_songs": n_songs, "held_out_songs": len(held_out), "extra_loops": len(others)})
         wandb.define_metric("epoch")
         for group in ("held-out/*", "feel/*", "samples/*"):
             wandb.define_metric(group, step_metric="epoch")
@@ -197,7 +209,7 @@ def train(args):
                 f"(rhythm {results['held-out/rhythm']:.3f}, pitch {results['held-out/pitch']:.3f}) | "
                 f"{(time.time() - started) / 60:.1f} min{'  <- best' if improved else ''}")
 
-        state = dict(optimizer=optimizer.state_dict(), step=step, epoch=epoch, best=best, stale=stale, args=vars(args),
+        state = dict(optimizer=optimizer.state_dict(), step=step, epoch=epoch, best=float(best), stale=stale, args=vars(args),
                      results={k: float(v) for k, v in results.items()}, wandb_id=run.id if wandb else None)
         save_checkpoint(out_dir / "model_last.pt", model, language, **state)
         if improved:
@@ -206,7 +218,7 @@ def train(args):
             save_checkpoint(out_dir / f"model_epoch{epoch}.pt", model, language, epoch=epoch, results=state["results"])
 
         if args.sample_every and (epoch % args.sample_every == 0 or last):
-            results |= log_samples(wandb, model, language, real)
+            results |= log_samples(wandb, model, language, real, out_dir / "samples" / f"epoch {epoch}")
             line += f" | {results['feel/distance from your songs']:.2f} from your songs"
         print(line, flush=True)
         if wandb:
@@ -227,6 +239,7 @@ def train(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train the loop model", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--data", default=str(PROJECT_ROOT / "data" / "loops.jsonl.gz"), help="Made by prepare.py")
+    parser.add_argument("--extra_data", help="More loops to learn from, by anyone. The vocabulary and the held-out songs still come from --data")
     parser.add_argument("--min_songs_per_tag", type=int, default=5, help="Ignore styles and producers rarer than this")
 
     model = parser.add_argument_group("model")

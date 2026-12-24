@@ -26,6 +26,15 @@ This writes `data/loops.jsonl.gz`. `--export_midi` also saves every loop as a MI
 - `[digicore] addict 176 @prod_pk.mid` gives a style, a BPM and a producer. A style needs at least 5 songs to count. Add new producers to `PRODUCERS` in `utils/metadata.py`.
 - `gen_0.mid`, `gen_1.mid` and so on are skipped, because that's what `generate.py` calls its output.
 
+### Learning from other people's loops too
+
+```bash
+python scripts/prepare.py --others_of data/loops.jsonl.gz --out data/others.jsonl.gz --data_path "path/to/their loops"
+python scripts/train.py --run_name my-run --extra_data data/others.jsonl.gz --out_dir checkpoints/my-run
+```
+
+This leaves out drum patterns and anything that's also one of my songs. Held-out loss is still measured on my songs only, so runs with and without it can be compared.
+
 ## 2. Train
 
 ```bash
@@ -40,6 +49,8 @@ Runs log to [pikruse-personal/midi-gen](https://wandb.ai/pikruse-personal/midi-g
 | `held-out/rhythm`, `pitch`, `length`, `bar` | Which kind of decision it finds hard. `bar` is copy, rest or write something new |
 | `feel/distance from your songs` | How far its loops are from mine on things like bass movement, syncopation and leaps. 0 is a match |
 | `samples/piano rolls` | What it's writing, colored by part |
+
+The same loops are saved as MIDIs every 5 epochs, in the run's Files tab under `samples` and in the checkpoint folder.
 
 Checkpoints go to `checkpoints/part-aware`. `model_best.pt` has the lowest held-out loss. Continue a stopped run with `--resume checkpoints/part-aware/model_last.pt`.
 

@@ -10,6 +10,7 @@ from utils.loops import PART_NAMES
 from utils.parts import Note
 
 MAX_TOKENS = 3000  # far longer than any loop. Only here so a broken model can't run forever
+SPARE_MEMORY = 2 ** 30  # bytes a Mac GPU may hold on to between steps
 
 
 @dataclass
@@ -89,6 +90,10 @@ def write_loops(model, lang: Language, plans: List[Plan], temperature: float = 1
             break
         tokens[:, t] = torch.tensor(chosen, device=device)
         slots[:, t] = torch.tensor(rows, device=device)
+        # Each step makes slightly longer caches. PyTorch keeps the old ones for reuse, but they're now too short
+        # to be reused, so on a Mac they pile up until 100 loops take 20 GB.
+        if device.type == "mps" and torch.mps.driver_allocated_memory() - torch.mps.current_allocated_memory() > SPARE_MEMORY:
+            torch.mps.empty_cache()
     return scribes
 
 

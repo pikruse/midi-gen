@@ -127,5 +127,5 @@ if __name__ == "__main__":
     choice.add_argument("--top_p", type=float, default=0.95)
     choice.add_argument("--chromatic", action="store_true", help="Allow notes outside the key")
     choice.add_argument("--seed", type=int)
-    choice.add_argument("--device", default="auto")
+    choice.add_argument("--device", default="cpu", help="A Mac GPU (mps) is slower at this and uses far more memory")
     generate(parser.parse_args())

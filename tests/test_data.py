@@ -6,7 +6,7 @@ import pytest
 from helpers import BAR, EIGHTH, example_loop, example_parts, make_flp, write_midi
 from scripts.prepare import DEFAULT_EXCLUDE
 from utils.flp import PLUGIN, SAMPLER, find_projects, read_project
-from utils.loops import collect, group_versions, hold_out, load_loops, loops_from_midi, loops_from_project, save_loops, to_score
+from utils.loops import collect, group_versions, hold_out, load_loops, loops_from_midi, loops_from_project, only_others, save_loops, to_score
 from utils.metadata import parse_filename, parse_title
 from utils.parts import assemble, detect_key, split_voices
 
@@ -145,3 +145,13 @@ def test_saving_and_exporting(tmp_path):
     score = to_score(loops[0].named_parts(), 163)
     assert [t.name for t in score.tracks] == ["Bass", "Chords", "Lead", "Counter"]
     assert round(score.tempos[0].qpm) == 163
+
+
+def test_other_peoples_loops_leave_out_drums_and_your_songs():
+    yours = [example_loop(i) for i in range(3)]
+    theirs = [example_loop(10 + i, song=0, path=path) for i, path in enumerate(
+        ["others/some drumkit/chatter.mid", "others/pack/Drum MIDI/idea.mid", "others/pack/hh12.mid", "others/hatch.mid"])]
+    yours_again = example_loop(1, shift=5, path="others/your song in another key.mid")
+    kept = only_others(theirs + [yours_again], yours)
+    assert [l.path for l in kept] == ["others/some drumkit/chatter.mid", "others/hatch.mid"]
+    assert not any("prod_pk" in l.producers for l in kept) and yours[0].producers == ["prod_pk"]

@@ -2,8 +2,9 @@
 import gzip
 import hashlib
 import json
+import re
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -11,7 +12,7 @@ import symusic
 
 from utils.flp import Project, find_projects, is_melodic, read_project
 from utils.metadata import parse_filename, parse_title
-from utils.parts import BAR, BEAT, Note, assemble, detect_key
+from utils.parts import BAR, BEAT, Note, assemble, detect_key, in_key
 
 BARS = 8
 LOOP = BARS * BAR
@@ -244,10 +245,28 @@ def hold_out(loops: List[Loop], percent: float = 10):
             loop.held_out, loop.styles, loop.producers = held, styles, producers
 
 
+# Whole words only: "what" isn't a hat, and a drumkit can have melodies in it.
+NOT_MELODIC = re.compile(r"(?<![a-z])(drums?(?![ _-]?kit)|(hi[ -]?)?hats?|hh\d*|kicks?|snares?|claps?|percs?|percussion|rims?|808s?|scales?)(?![a-z0-9])",
+                         re.IGNORECASE)
+
+
+def only_others(loops: List[Loop], yours: List[Loop]) -> List[Loop]:
+    """
+    Other people's loops worth learning from. Drum patterns and loops that wander out of key are
+    left out, and so is anything that's also one of your songs, or held-out songs would leak into training.
+    """
+    loops = [l for l in loops if not NOT_MELODIC.search(l.path) and in_key(l.notes(), l.key) >= 0.9
+             and len({p % 12 for _, _, p in l.notes()}) >= 4]
+    together = [replace(l) for l in yours + loops]
+    group_versions(together)
+    taken = {l.song for l in together[:len(yours)]}
+    return [replace(l, producers=[p for p in l.producers if p != "prod_pk"])  # FL projects get this tag unless their name says otherwise
+            for l in together[len(yours):] if l.song not in taken]
+
+
 ### LOADING FOLDERS, SAVING AND EXPORTING ###
 def collect(paths: Sequence[str], exclude: Optional[str] = None, val_percent: float = 10) -> List[Loop]:
     """Every loop in these folders' MIDI files and FL projects."""
-    import re
     skipped, loops, counts = Counter(), {}, Counter()
 
     def keep(new):
