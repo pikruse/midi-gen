@@ -1,3 +1,4 @@
+import math
 from dataclasses import asdict, dataclass
 from typing import List, Optional, Tuple
 
@@ -15,9 +16,31 @@ class ModelConfig:
     d_ff: int = 1024
     max_seq_len: int = 1024
     dropout: float = 0.1
+    # Which tokens carry time. The model reads the beat grid straight from the token ids.
+    bar_id: int = 3
+    first_position_id: int = 0
+    n_positions: int = 96  # steps per bar
 
     def to_dict(self) -> dict:
         return asdict(self)
+
+
+def musical_time(x: torch.Tensor, config: ModelConfig) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Work out where in the music each token sits.
+
+    Returns:
+        steps since the first bar, and steps since the current bar, both (batch, seq)
+    """
+    is_bar = x == config.bar_id
+    is_position = (x >= config.first_position_id) & (x < config.first_position_id + config.n_positions)
+    # Pitches, velocities and durations belong to the last Bar or Position token before them.
+    group = (is_bar | is_position).long().cumsum(dim=1)
+    values = torch.where(is_position, x - config.first_position_id, 0)
+    in_bar = torch.zeros(x.size(0), x.size(1) + 1, dtype=torch.long, device=x.device)
+    in_bar = in_bar.scatter_add(1, group, values).gather(1, group)
+    bar = (is_bar.long().cumsum(dim=1) - 1).clamp(min=0)
+    return bar * config.n_positions + in_bar, in_bar
 
 
 def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -64,15 +87,18 @@ class MidiTransformer(nn.Module):
         super().__init__()
         self.config = config
         self.embedding = nn.Embedding(config.vocab_size, config.d_model)
+        self.beat_embedding = nn.Embedding(config.n_positions, config.d_model)
         self.drop = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList(Block(config) for _ in range(config.n_layers))
         self.norm = nn.LayerNorm(config.d_model)
 
-        head_dim = config.d_model // config.n_heads
-        freqs = 10000.0 ** (-torch.arange(0, head_dim, 2).float() / head_dim)
-        angles = torch.outer(torch.arange(config.max_seq_len).float(), freqs)
-        self.register_buffer("cos", angles.cos(), persistent=False)
-        self.register_buffer("sin", angles.sin(), persistent=False)
+        # Half of each attention head measures distance in tokens, the other half in musical time.
+        # Musical time makes "same beat, one bar ago" a fixed distance, which is how loops repeat.
+        n_freqs = config.d_model // config.n_heads // 4
+        token_freqs = 10000.0 ** (-torch.arange(n_freqs).float() / n_freqs)
+        periods = 3.0 * 2.0 ** torch.linspace(0, 11, n_freqs)  # from 1/32 note to 64 bars
+        self.register_buffer("token_freqs", token_freqs, persistent=False)
+        self.register_buffer("time_freqs", 2 * math.pi / periods, persistent=False)
 
         self.apply(self._init_weights)
         for block in self.blocks:  # keep the residual stream's scale steady as depth grows
@@ -94,12 +120,18 @@ class MidiTransformer(nn.Module):
         Returns:
             logits (batch, seq, vocab_size)
         """
-        return self._run(x, caches=None)[0]
+        return self._run(x)[0]
 
-    def _run(self, x: torch.Tensor, caches: Optional[List]):
-        start = 0 if caches is None else caches[0][0].size(2)
-        cos, sin = self.cos[start:start + x.size(1)], self.sin[start:start + x.size(1)]
-        h = self.drop(self.embedding(x))
+    def _run(self, x: torch.Tensor, caches: Optional[List] = None):
+        """Run the full sequence x, or only its last token if caches holds everything before it."""
+        steps, in_bar = musical_time(x, self.config)
+        index = torch.arange(x.size(1), device=x.device).expand_as(x)
+        if caches is not None:
+            x, steps, in_bar, index = (t[:, -1:] for t in (x, steps, in_bar, index))
+        angles = torch.cat([index[..., None] * self.token_freqs, steps[..., None] * self.time_freqs], dim=-1)
+        cos, sin = angles.cos()[:, None], angles.sin()[:, None]  # (batch, 1, seq, head_dim / 2)
+
+        h = self.drop(self.embedding(x) + self.beat_embedding(in_bar))
         new_caches = []
         for i, block in enumerate(self.blocks):
             h, cache = block(h, cos, sin, None if caches is None else caches[i])
@@ -132,11 +164,11 @@ class MidiTransformer(nn.Module):
         """
         self.eval()
         max_len = min(max_len or self.config.max_seq_len, self.config.max_seq_len)
-        out, caches, step = prompt, None, prompt
+        out, caches = prompt, None
         n_bars = (prompt == bar_id).sum(dim=1)
 
         while out.size(1) < max_len:
-            logits, caches = self._run(step, caches)
+            logits, caches = self._run(out, caches)
             logits = logits[:, -1].float() / temperature
             logits = logits.masked_fill(~allowed_next[out[:, -1]], float("-inf"))
             if bars is not None:

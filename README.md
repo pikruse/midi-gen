@@ -36,7 +36,7 @@ python scripts/generate.py -n 8 --key D#m --bpm 176 --style digicore --producer 
 python scripts/generate.py -n 8 --prompt my_loop.mid --prompt_bars 2   # keep 2 bars, write the rest
 ```
 
-`--bars` sets the exact length (default 8). Lower `--temperature` for safer ideas, raise it for stranger ones.
+`--bars` sets the exact length (default 8). `--temperature` defaults to 0.8. Raise it for stranger ideas, which also repeat less from bar to bar.
 
 ## Filenames are labels
 

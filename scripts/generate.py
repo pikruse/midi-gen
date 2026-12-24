@@ -85,7 +85,7 @@ if __name__ == "__main__":
     parser.add_argument("--producer", nargs="*", default=[])
     parser.add_argument("--prompt", help="MIDI file to continue")
     parser.add_argument("--prompt_bars", type=int, default=2, help="How many bars of the prompt to keep")
-    parser.add_argument("--temperature", type=float, default=1.0, help="Lower is safer, higher is more random")
+    parser.add_argument("--temperature", type=float, default=0.8, help="Lower is safer, higher is more random")
     parser.add_argument("--top_k", type=int)
     parser.add_argument("--top_p", type=float, default=0.95)
     parser.add_argument("--max_len", type=int, help="Token limit (default: the model's maximum)")

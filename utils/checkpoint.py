@@ -34,12 +34,14 @@ def load_model(checkpoint: dict) -> Tuple[MidiTransformer, MidiTokenizer]:
     return model, MidiTokenizer.from_state(checkpoint["tokenizer"])
 
 
-def load_pretrained(checkpoint: dict, tokenizer: MidiTokenizer, dropout: float) -> MidiTransformer:
+def load_pretrained(checkpoint: dict, tokenizer: MidiTokenizer, dropout: float, max_seq_len: int) -> MidiTransformer:
     """
     Start a new model from a pretrained one. The vocabularies may differ in styles
-    and producers: tokens both have keep their weights, new ones start fresh.
+    and producers: tokens both have keep their weights, new ones start fresh. The
+    length limit may differ too, since positions are computed rather than learned.
     """
-    config = ModelConfig(**{**checkpoint["model_config"], "vocab_size": len(tokenizer), "dropout": dropout})
+    config = ModelConfig(**{**checkpoint["model_config"], "vocab_size": len(tokenizer), "dropout": dropout,
+                            "max_seq_len": max_seq_len})
     model = MidiTransformer(config)
     state = dict(checkpoint["model_state"])
     old_rows = {token: i for i, token in enumerate(checkpoint["tokenizer"]["tokens"])}

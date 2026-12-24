@@ -5,7 +5,7 @@ import pytest
 import symusic
 import torch
 
-from model.model import MidiTransformer, ModelConfig
+from model.model import MidiTransformer, ModelConfig, musical_time
 from utils.checkpoint import load_model, load_pretrained, read_checkpoint, save_checkpoint
 from utils.dataset import MidiDataset, collate_fn, load_cache, load_songs, save_cache, split_songs
 from utils.metadata import parse_filename
@@ -43,7 +43,9 @@ def notes_of(score):
 
 def tiny_model(tokenizer, **kwargs):
     torch.manual_seed(0)
-    return MidiTransformer(ModelConfig(len(tokenizer), d_model=32, n_heads=2, n_layers=2, d_ff=64, **kwargs)).eval()
+    settings = dict(d_model=32, n_heads=2, n_layers=2, d_ff=64, bar_id=tokenizer.bar_id,
+                    first_position_id=tokenizer.first_position_id, n_positions=tokenizer.n_positions)
+    return MidiTransformer(ModelConfig(len(tokenizer), **{**settings, **kwargs})).eval()
 
 
 # --- filenames ---
@@ -169,17 +171,27 @@ def test_controls_are_not_targets_and_only_real_endings_get_eos(songs):
 
 # --- model ---
 def test_model_never_sees_the_future_or_the_padding():
-    model, x = tiny_model(MidiTokenizer()), torch.randint(4, 100, (1, 20))
+    model, x = tiny_model(MidiTokenizer()), torch.randint(3, 404, (1, 20))
     changed = x.clone()
     changed[0, 12:] = 0
     assert torch.allclose(model(x)[:, :12], model(changed)[:, :12], atol=1e-5)
 
 
+def test_musical_time_matches_the_midi():
+    tokenizer = MidiTokenizer()
+    notes = [(0, 1, 60), (1.5, 1, 62), (4, 1, 64), (4, 1, 67), (13.25, 1, 65)]  # bar 3 is empty
+    ids = torch.tensor(tokenizer.encode_track(make_track(notes), TPQ).astype(int))[None]
+    steps, in_bar = musical_time(ids, tiny_model(tokenizer).config)
+    is_pitch = torch.tensor(tokenizer.is_pitch)[ids]
+    assert (steps[is_pitch] / 24).tolist() == [beat for beat, _, _ in notes]
+    assert (in_bar[is_pitch] / 24).tolist() == [beat % 4 for beat, _, _ in notes]
+
+
 def test_cached_generation_matches_full_forward():
-    model, x = tiny_model(MidiTokenizer()), torch.randint(4, 100, (2, 20))
-    _, caches = model._run(x[:, :8], None)
+    model, x = tiny_model(MidiTokenizer()), torch.randint(3, 404, (2, 20))
+    _, caches = model._run(x[:, :8])
     for i in range(8, 20):
-        logits, caches = model._run(x[:, i:i + 1], caches)
+        logits, caches = model._run(x[:, :i + 1], caches)
         assert torch.allclose(logits[:, 0], model(x)[:, i], atol=1e-4)
 
 
@@ -224,7 +236,8 @@ def test_fine_tuning_keeps_shared_tokens_and_adds_new_ones(tmp_path):
     model = tiny_model(pretrained)
     save_checkpoint(tmp_path / "p.pt", model, pretrained)
     tokenizer = MidiTokenizer(["glo", "ken"], ["prod_pk"])
-    tuned = load_pretrained(read_checkpoint(tmp_path / "p.pt"), tokenizer, dropout=0.0).eval()
+    tuned = load_pretrained(read_checkpoint(tmp_path / "p.pt"), tokenizer, dropout=0.0, max_seq_len=2048).eval()
+    assert tuned.config.max_seq_len == 2048
     for token in ("Pitch_60", "Key_C/Am", "BPM_140"):
         assert torch.equal(tuned.embedding.weight[tokenizer.vocab[token]], model.embedding.weight[pretrained.vocab[token]])
     n = pretrained.n_music_tokens
@@ -235,7 +248,7 @@ def test_can_learn(songs):
     """The model must be able to memorize two songs, or something is wrong with the targets or the masking."""
     tokenizer = MidiTokenizer()
     torch.manual_seed(0)
-    model = MidiTransformer(ModelConfig(len(tokenizer), d_model=128, n_heads=4, n_layers=2, d_ff=256, dropout=0.0))
+    model = tiny_model(tokenizer, d_model=128, n_heads=4, d_ff=256, dropout=0.0).train()
     inputs, targets = collate_fn([MidiDataset(songs, tokenizer, max_seq_len=128, train=False)[i] for i in range(2)])
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-3)
     for _ in range(200):

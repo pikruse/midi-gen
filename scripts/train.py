@@ -44,8 +44,8 @@ def evaluate(model, loader, device, is_pitch) -> dict:
 
 def make_optimizer(model: MidiTransformer, lr: float) -> torch.optim.AdamW:
     """Weight decay on the weight matrices only, not on embeddings, norms or biases."""
-    decay = [p for n, p in model.named_parameters() if p.dim() > 1 and n != "embedding.weight"]
-    rest = [p for n, p in model.named_parameters() if p.dim() <= 1 or n == "embedding.weight"]
+    decay = [p for n, p in model.named_parameters() if p.dim() > 1 and "embedding" not in n]
+    rest = [p for n, p in model.named_parameters() if p.dim() <= 1 or "embedding" in n]
     return torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": rest, "weight_decay": 0.0}],
                              lr=lr, betas=(0.9, 0.95))
 
@@ -73,12 +73,13 @@ def train(args):
         tokenizer = MidiTokenizer(common_values(train_songs, "styles", args.min_songs_per_tag),
                                   common_values(train_songs, "producers", args.min_songs_per_tag))
         if args.init_from:
-            model = load_pretrained(read_checkpoint(args.init_from), tokenizer, args.dropout)
+            model = load_pretrained(read_checkpoint(args.init_from), tokenizer, args.dropout, args.max_seq_len)
             print(f"Starting from pretrained {args.init_from}")
         else:
             model = MidiTransformer(ModelConfig(
                 vocab_size=len(tokenizer), d_model=args.d_model, n_heads=args.n_heads, n_layers=args.n_layers,
-                d_ff=4 * args.d_model, max_seq_len=args.max_seq_len, dropout=args.dropout))
+                d_ff=4 * args.d_model, max_seq_len=args.max_seq_len, dropout=args.dropout, bar_id=tokenizer.bar_id,
+                first_position_id=tokenizer.first_position_id, n_positions=tokenizer.n_positions))
     model.to(device).train()
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model parameters: {n_params:,} | vocab: {len(tokenizer)}")
@@ -197,7 +198,7 @@ if __name__ == "__main__":
     model.add_argument("--dropout", type=float, default=0.1)
 
     run = parser.add_argument_group("training")
-    run.add_argument("--init_from", help="Fine-tune this pretrained checkpoint (its model size wins over --d_model etc.)")
+    run.add_argument("--init_from", help="Fine-tune this pretrained checkpoint (keeps its --d_model, --n_heads and --n_layers)")
     run.add_argument("--resume", help="Continue a run from its model_last.pt")
     run.add_argument("--epochs", type=int, default=100)
     run.add_argument("--max_steps", type=int, help="Train for this many steps instead of --epochs")

@@ -86,6 +86,8 @@ class MidiTokenizer:
 
         self.pad_id, self.bos_id, self.eos_id = (self.vocab[f"{t}_None"] for t in ("PAD", "BOS", "EOS"))
         self.bar_id = self.vocab["Bar_None"]
+        self.first_position_id = self.vocab["Position_0"]
+        self.n_positions = sum(t.startswith("Position_") for t in self.tokens)
         self.types = np.array([t.split("_")[0] for t in self.tokens])
         self.is_pitch = self.types == "Pitch"
         self.pitch_offset = self.vocab[f"Pitch_{PITCH_RANGE[0]}"] - PITCH_RANGE[0]
