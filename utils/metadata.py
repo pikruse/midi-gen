@@ -45,3 +45,11 @@ def parse_filename(filename: str) -> Metadata:
         styles=styles,
         producers=[p for p, pattern in PRODUCERS.items() if re.search(pattern, name)],
     )
+
+
+def parse_title(filename: str) -> str:
+    """The song's title alone, or "" if there isn't a telling one. "[glo] Let Go 140 prod pk (autosaved)" gives "letgo"."""
+    name = re.sub(r"\[.*?\]|\(.*?(\)|$)", " ", filename.lower())
+    name = re.split(r"\bprod\b|@|(?<![a-z0-9])pk(?![a-z0-9])|\.mid|\.flp|\.zip", re.sub(r"^\s*h4yden\s*-", "", name))[0]
+    title = re.sub(r"[^a-z]|bpm|(?<![a-z])[a-g](sharp|flat)?min(?![a-z])", "", name)
+    return title if len(title) >= 5 and title != "untitled" else ""

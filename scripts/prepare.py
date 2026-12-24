@@ -37,6 +37,7 @@ if __name__ == "__main__":
         folder.mkdir(parents=True, exist_ok=True)
         for loop in loops:
             name = re.sub(r"[^\w\s.@()\[\]-]", "", loop.name).strip() or "untitled"
-            used[name] += 1
-            to_score(loop.named_parts(), loop.bpm).dump_midi(folder / f"{name}{f' {used[name]}' if used[name] > 1 else ''}.mid")
+            used[name.lower()] += 1  # Macs treat "Dream" and "dream" as the same file
+            number = used[name.lower()]
+            to_score(loop.named_parts(), loop.bpm).dump_midi(folder / f"{name}{f' {number}' if number > 1 else ''}.mid")
         print(f"Wrote {len(loops)} MIDIs to {folder}")

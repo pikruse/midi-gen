@@ -10,7 +10,7 @@ from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 import symusic
 
 from utils.flp import Project, find_projects, is_melodic, read_project
-from utils.metadata import parse_filename
+from utils.metadata import parse_filename, parse_title
 from utils.parts import BAR, BEAT, Note, assemble, detect_key
 
 BARS = 8
@@ -191,6 +191,8 @@ def _phrases(loop: Loop) -> set:
         for i in range(len(times) - size + 1):
             run = times[i:i + size]
             base = min(events[run[0]])
+            if len({p % 12 for t in run for p in events[t]}) < 3:
+                continue  # one or two repeated notes could be anyone's
             found.add((size, run[0] % 32) + tuple((t - run[0], tuple(sorted({(p - base) % 12 for p in events[t]}))) for t in run))
     return found
 
@@ -217,9 +219,10 @@ def group_versions(loops: List[Loop]):
     for (a, b), n in shared.items():
         if n >= 6 and n >= 0.33 * min(len(phrases[a]), len(phrases[b])):
             parent[root(a)] = root(b)
-    same_file = {}
+    seen = {}  # sections of one file, and files with the same title, belong together too
     for i, loop in enumerate(loops):
-        parent[root(i)] = root(same_file.setdefault(loop.path, i))
+        for clue in filter(None, (("file", loop.path), ("title", t) if (t := parse_title(loop.name)) else None)):
+            parent[root(i)] = root(seen.setdefault(clue, i))
     for i, loop in enumerate(loops):
         loop.song = root(i)
 

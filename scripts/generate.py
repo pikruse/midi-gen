@@ -1,9 +1,13 @@
+import os
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
 import argparse
+import re
 import sys
 from itertools import count, islice
 from pathlib import Path
 
-import symusic
 import torch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -11,53 +15,72 @@ sys.path.append(str(PROJECT_ROOT))
 
 from scripts.train import pick_device
 from utils.checkpoint import load_model, read_checkpoint
-from utils.dataset import load_file
-from utils.tokenizer import KEYS, parse_key
+from utils.compose import Plan, write_loops
+from utils.language import BUSY_LEVELS, MOST_COPIES
+from utils.loops import BARS, PART_NAMES, loops_from_midi, to_score
+from utils.parts import BAR, KEYS
 
 
-def trim(score: symusic.Score, bars: int) -> symusic.Score:
-    """Cut notes at the end of the last bar so the MIDI loops cleanly."""
-    end = bars * 4 * score.ticks_per_quarter
-    for track in score.tracks:
-        for note in track.notes:
-            note.duration = min(note.duration, end - note.time)
-    return score
+def parse_key(text: str) -> int:
+    """Turn "D#m", "dsharpmin", "Eb" or "F major" into an index into KEYS."""
+    match = re.fullmatch(r"([a-g])(sharp|#|flat|b)?\s*(minor|min|m|major|maj)?", text.strip().lower())
+    if not match:
+        raise SystemExit(f"Can't read key {text!r}. Try something like Cm, F#m or Eb.")
+    note, accidental, quality = match.groups()
+    pitch = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}[note]
+    pitch += {"sharp": 1, "#": 1, "flat": -1, "b": -1, None: 0}[accidental]
+    return (pitch + (3 if quality in ("minor", "min", "m") else 0)) % 12
 
 
-def generate_midi(args):
+def parse_busy(items) -> dict:
+    """Turn ["bass=4", "lead=3"] into {"bass": 4, "lead": 3}."""
+    levels = {}
+    for item in items:
+        part, _, level = item.partition("=")
+        if part not in PART_NAMES or not level.isdigit() or not 1 <= int(level) <= BUSY_LEVELS:
+            raise SystemExit(f"Can't read --busy {item}. Use a part and a level from 1 to {BUSY_LEVELS}, like bass=4.")
+        levels[part] = int(level)
+    return levels
+
+
+def generate(args):
     device = pick_device(args.device)
     if args.seed is not None:
         torch.manual_seed(args.seed)
-    model, tokenizer = load_model(read_checkpoint(args.checkpoint))
-    model.to(device).eval()
+    model, language = load_model(read_checkpoint(args.checkpoint))
+    model.to(device)
 
-    unknown = [s for s in args.style if s not in tokenizer.styles] + [
-        p for p in args.producer if p not in tokenizer.producers]
+    unknown = [s for s in args.style if s not in language.styles] + [p for p in args.producer if p not in language.producers]
     if unknown:
         raise SystemExit(f"This model doesn't know: {', '.join(unknown)}\n"
-                         f"Styles: {', '.join(tokenizer.styles)}\nProducers: {', '.join(tokenizer.producers)}")
+                         f"Styles: {', '.join(language.styles)}\nProducers: {', '.join(language.producers)}")
 
     bpm, key = args.bpm, parse_key(args.key) if args.key else None
-    music = []
-    if args.prompt:
-        songs, problem = load_file((str(Path(args.prompt).expanduser()), "merge"))
-        if problem:
-            raise SystemExit(f"Can't start from {args.prompt}: {problem}")
-        song = songs[0]
-        starts = (song.ids == tokenizer.bar_id).nonzero()[0]
-        ids = song.ids[:starts[args.prompt_bars]] if len(starts) > args.prompt_bars else song.ids
-        if key is None:
-            key = song.key
-        shift = (key - song.key + 6) % 12 - 6  # move the prompt into the requested key by the shortest route
-        music, bpm = tokenizer.transpose(ids, shift).tolist(), bpm or song.bpm
+    keep, openings, parts = [], {}, args.parts
+    if args.midi:
+        try:
+            loop = loops_from_midi(str(Path(args.midi).expanduser()))[0]
+        except (ValueError, IndexError, RuntimeError) as error:
+            raise SystemExit(f"Can't use {args.midi}: {error or 'too few notes'}")
+        key = loop.key if key is None else key
+        bpm = bpm or loop.bpm
+        theirs = [(name, language.encode_part(name, notes, loop.key)) for name, notes in loop.named_parts()]
+        if args.prompt_bars:
+            openings = {}
+            for name, tokens in theirs:
+                openings.setdefault(name, tokens)
+            parts = parts or list(openings)
+        else:
+            parts = parts or [p for p in ("bass", "chords", "lead", "counter") if p not in dict(theirs)] or ["counter"]
+            keep = [(name, tokens) for name, tokens in theirs if name not in parts or name in MOST_COPIES]
+        print(f"Read {args.midi}: {', '.join(name for name, _ in theirs)} in {KEYS[loop.key]}")
+    parts = parts or ["bass", "chords", "lead", "counter"]
 
-    prompt = [tokenizer.bos_id] + tokenizer.control_ids(args.producer, args.style, bpm, key) + music
-    tokens = model.generate(
-        torch.tensor([prompt] * args.num_samples, device=device),
-        allowed_next=torch.tensor(tokenizer.allowed_next(), device=device),
-        eos_id=tokenizer.eos_id, bar_id=tokenizer.bar_id, bars=args.bars or None,
-        max_len=args.max_len, temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
-    ).tolist()
+    plan = Plan(parts, language.control_tokens(args.producer, args.style, bpm, key), keep, parse_busy(args.busy), openings,
+                args.prompt_bars)
+    if key is None:
+        key = int(torch.randint(12, (1,)))
+    scribes = write_loops(model, language, [plan] * args.num_samples, args.temperature, args.top_p, not args.chromatic)
 
     output = Path(args.output or PROJECT_ROOT / "data" / "output" / "gen.mid").expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -66,34 +89,43 @@ def generate_midi(args):
     else:  # number the files, skipping numbers already used
         numbered = (output.with_name(f"{output.stem}_{i}{output.suffix}") for i in count())
         paths = islice((p for p in numbered if not p.exists()), args.num_samples)
-    for path, ids in zip(list(paths), tokens):
-        score = tokenizer.decode(ids, bpm=bpm)
-        if args.bars:
-            score = trim(score, args.bars)
-        score.dump_midi(path)
-        n_bars = ids.count(tokenizer.bar_id)
-        cut = "" if ids[-1] == tokenizer.eos_id else f" (hit the {len(ids)}-token limit before finishing)"
-        print(f"{path}: {sum(len(t.notes) for t in score.tracks)} notes, {n_bars} bars"
-              + (f", {KEYS[key]}" if key is not None else "") + cut)
+    for path, scribe in zip(list(paths), scribes):
+        written = [(name, [(s, min(l, args.bars * BAR - s), p) for s, l, p in notes if s < args.bars * BAR])
+                   for name, notes in scribe.notes(key)]
+        written = [(name, notes) for name, notes in written if notes]
+        if args.one_track:
+            written = [("loop", sorted(n for _, notes in written for n in notes))]
+        to_score(written, bpm).dump_midi(path)
+        print(f"{path}: {KEYS[key]}, " + ", ".join(f"{name} {len(notes)}" for name, notes in written))
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Generate MIDI with a trained model",
+    parser = argparse.ArgumentParser(description="Write MIDI loops with a trained model",
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--checkpoint", default=str(PROJECT_ROOT / "checkpoints" / "model_best.pt"))
-    parser.add_argument("--output", help="Defaults to data/output/gen_0.mid, gen_1.mid and so on")
+    parser.add_argument("--checkpoint", default=str(PROJECT_ROOT / "checkpoints" / "part-aware" / "model_best.pt"))
     parser.add_argument("--num_samples", "-n", type=int, default=1)
-    parser.add_argument("--bars", type=int, default=8, help="Exact length in bars (0 = let the model decide)")
-    parser.add_argument("--key", help="Like Cm, F#m or Eb")
-    parser.add_argument("--bpm", type=float)
-    parser.add_argument("--style", nargs="*", default=[])
-    parser.add_argument("--producer", nargs="*", default=[])
-    parser.add_argument("--prompt", help="MIDI file to continue")
-    parser.add_argument("--prompt_bars", type=int, default=2, help="How many bars of the prompt to keep")
-    parser.add_argument("--temperature", type=float, default=1.0, help="Lower is safer, higher is more random")
-    parser.add_argument("--top_k", type=int)
-    parser.add_argument("--top_p", type=float, default=0.95)
-    parser.add_argument("--max_len", type=int, help="Token limit (default: the model's maximum)")
-    parser.add_argument("--seed", type=int)
-    parser.add_argument("--device", default="auto")
-    generate_midi(parser.parse_args())
+    parser.add_argument("--output", help="Defaults to data/output/gen_0.mid, gen_1.mid and so on")
+    parser.add_argument("--one_track", action="store_true", help="Put every part on one track, like a MIDI export")
+
+    music = parser.add_argument_group("what to write")
+    music.add_argument("--parts", nargs="+", choices=PART_NAMES, help="Parts to write, in this order "
+                                                                       "(default: bass chords lead counter)")
+    music.add_argument("--busy", nargs="*", default=[], metavar="PART=LEVEL",
+                       help="How busy a part is, from 1 (held notes) to 4 (constant movement), like bass=4 lead=3")
+    music.add_argument("--key", help="Like Cm, F#m or Eb")
+    music.add_argument("--bpm", type=float)
+    music.add_argument("--style", nargs="*", default=[])
+    music.add_argument("--producer", nargs="*", default=[])
+    music.add_argument("--bars", type=int, default=BARS, choices=[4, BARS])
+
+    start = parser.add_argument_group("starting from your own MIDI")
+    start.add_argument("--midi", help="Keep this MIDI and write --parts around it")
+    start.add_argument("--prompt_bars", type=int, default=0, help="Instead, keep only this many bars and write the rest")
+
+    choice = parser.add_argument_group("how adventurous")
+    choice.add_argument("--temperature", type=float, default=1.0, help="Lower is safer, higher is stranger")
+    choice.add_argument("--top_p", type=float, default=0.95)
+    choice.add_argument("--chromatic", action="store_true", help="Allow notes outside the key")
+    choice.add_argument("--seed", type=int)
+    choice.add_argument("--device", default="auto")
+    generate(parser.parse_args())

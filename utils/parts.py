@@ -38,7 +38,7 @@ def detect_key(pitches: Sequence[int]) -> int:
         with np.errstate(invalid="ignore"):
             tie_break = max(np.corrcoef(counts, np.roll(_MAJOR_PROFILE, k))[0, 1],
                             np.corrcoef(counts, np.roll(_MINOR_PROFILE, k - 3))[0, 1])
-        scores.append(round(counts @ np.roll(_IN_SCALE, k), 2) * 10 + np.nan_to_num(tie_break))
+        scores.append(30 * (counts @ np.roll(_IN_SCALE, k)) + np.nan_to_num(tie_break))
     return int(np.argmax(scores))
 
 
@@ -271,6 +271,12 @@ def split_voices(notes: Sequence[Note]) -> Parts:
 
 
 ### PUTTING SEPARATE TRACKS TOGETHER ###
+def _wrong_key(notes: Sequence[Note], key: int) -> bool:
+    """True if the notes clearly belong to another key, as when a patch is transposed. A few outside notes are fine."""
+    fit = in_key(notes, key)
+    return fit < 0.9 and max(in_key(notes, k) for k in range(12)) >= fit + 0.12
+
+
 def _median(notes: Sequence[Note]) -> float:
     return float(np.median([n[2] for n in notes]))
 
@@ -303,7 +309,7 @@ def assemble(tracks: Sequence[List[Note]], fix_octaves: bool = False) -> Tuple[P
     """
     key = detect_key([n[2] for t in tracks for n in t])
     kept: List[List[Note]] = []
-    for track in sorted((t for t in tracks if in_key(t, key) >= 0.9), key=len, reverse=True):
+    for track in sorted((t for t in tracks if not _wrong_key(t, key)), key=len, reverse=True):
         spots = _spots(track)
         if not any(len(spots & _spots(other)) >= 0.9 * len(spots) for other in kept):
             kept.append(track)
