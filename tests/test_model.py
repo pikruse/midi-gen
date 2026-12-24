@@ -1,3 +1,7 @@
+import subprocess
+import sys
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
@@ -5,12 +9,15 @@ import torch
 from helpers import EIGHTH, example_loop, example_parts, write_midi
 from model.model import ModelConfig
 from scripts.generate import parse_busy, parse_key
+from utils import compose
 from utils.checkpoint import build_model, load_model, read_checkpoint, save_checkpoint
 from utils.compose import Plan, write_loops
 from utils.dataset import LoopDataset, SongSampler, collate
 from utils.feel import distance, measure, summarize
 from utils.language import (BAR_START, BEAT_RHYTHM, KINDS, PART, PITCH, STACK, Language, Scribe, busyness, to_c)
+from utils.loops import save_loops
 from utils.parts import BAR, KEYS, in_key
+from utils.preview import COLORS, draw
 
 LOOPS = [example_loop(i, shift=i % 12 - 5) for i in range(24)]
 LANGUAGE = Language.from_loops(LOOPS)
@@ -88,6 +95,15 @@ def test_examples_line_up():
     assert targets[-1] == LANGUAGE.eos and (tokens[n_controls:] == targets[n_controls - 1:-1]).all()
     table = LANGUAGE.kinds_table()
     assert all(table[k, t] for k, t in zip(slots[n_controls - 1:, 0], targets[n_controls - 1:]))
+
+
+def test_batches_come_in_a_few_lengths():
+    data = LoopDataset(LOOPS, LANGUAGE, train=False)
+    tokens, slots, targets = collate([data[0], data[1]])
+    assert tokens.shape[1] % 64 == 0 and tokens.shape == targets.shape == slots.shape[:2]
+    for i in (0, 1):
+        own = data[i][0]
+        assert (tokens[i, :len(own)] == own).all() and not tokens[i, len(own):].any() and not targets[i, len(own):].any()
 
 
 def test_training_shuffles_parts_without_teaching_the_order():
@@ -171,6 +187,43 @@ def test_checkpoints_restore_the_model_and_reject_old_ones(tmp_path):
         read_checkpoint(tmp_path / "old.pt")
 
 
+def test_checkpoints_may_hold_numpy_numbers(tmp_path):
+    save_checkpoint(tmp_path / "m.pt", tiny_model(), LANGUAGE, best=np.float64(1.5))
+    assert read_checkpoint(tmp_path / "m.pt")["best"] == 1.5
+
+
+def test_a_stopped_run_can_continue(tmp_path):
+    save_loops([example_loop(i, shift=i % 12 - 5, held_out=i % 6 == 0) for i in range(24)], tmp_path / "loops.jsonl.gz")
+    script = Path(__file__).resolve().parent.parent / "scripts" / "train.py"
+
+    def train(*args):
+        command = [sys.executable, script, "--data", tmp_path / "loops.jsonl.gz", "--out_dir", tmp_path, "--device", "cpu", "--d_model", 32,
+                   "--n_layers", 1, "--sample_every", 2, "--no_wandb", *args]
+        result = subprocess.run(list(map(str, command)), capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        return result.stdout
+
+    # Other people's loops are learned from, but never measured on, and their rhythms don't join the vocabulary.
+    save_loops([example_loop(i, song=100 + i, lines=[[(b * BAR + 1, 5, 60 + b) for b in range(8)]]) for i in range(5)], tmp_path / "others.jsonl.gz")
+    first = train("--epochs", 1, "--extra_data", tmp_path / "others.jsonl.gz")
+    assert "Training on 20 loops" in first and "holding out 4 songs" in first and "Also learning from 5 loops" in first
+    assert [1] not in torch.load(tmp_path / "model_last.pt", weights_only=True)["language"]["rhythms"]
+    assert type(torch.load(tmp_path / "model_last.pt", weights_only=True)["best"]) is float
+    again = train("--epochs", 2, "--resume", tmp_path / "model_last.pt")
+    assert "Resuming after epoch 1" in again and "epoch   2" in again and "epoch   1" not in again
+    assert len(list((tmp_path / "samples" / "epoch 2").glob("gen_*.mid"))) == 4
+
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason="only Mac GPUs pile up memory")
+def test_writing_on_a_mac_gives_memory_back(monkeypatch):
+    monkeypatch.setattr(compose, "SPARE_MEMORY", 50 * 2 ** 20)
+    model, held = tiny_model(d_model=256).to("mps"), []  # small caches get reused, so it has to be wide
+    model.register_forward_hook(lambda *_: held.append(torch.mps.driver_allocated_memory() - torch.mps.current_allocated_memory()))
+    torch.mps.empty_cache()
+    write_loops(model, LANGUAGE, [Plan(["bass", "chords", "lead"])] * 8)
+    assert max(held) < 150 * 2 ** 20
+
+
 def test_can_learn():
     """It must be able to memorize two loops, or something is wrong with the targets or the masking."""
     model = tiny_model(d_model=96, n_heads=4).train()
@@ -192,6 +245,14 @@ def test_feel_notices_a_wrong_key_and_a_jumpy_bass():
     assert worse["lead/in key"] < 0.7 and worse["lead/syncopated"] == 1 and worse["bass/big jumps"] > 0.5
     real = summarize([measure(l.named_parts(), l.key) for l in LOOPS])
     assert distance(real, real) == 0 < distance(summarize([worse]), real)
+
+
+def test_drawings_show_every_repeated_note():
+    color = [int(COLORS["bass"][i:i + 2], 16) for i in (1, 3, 5)]
+    for length in (EIGHTH, EIGHTH // 2, EIGHTH // 4):
+        image = np.array(draw([("bass", [(i * length, length, 40) for i in range(8 * BAR // length)])]))
+        drawn = (image[18:] == color).all(-1).any(0).astype(int)  # the title takes the top 18 rows
+        assert (np.diff(np.r_[0, drawn]) == 1).sum() == 8 * BAR // length
 
 
 def test_options():

@@ -5,6 +5,7 @@ from typing import List, Sequence
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset, Sampler
 
@@ -65,8 +66,13 @@ class LoopDataset(Dataset):
 
 
 def collate(batch):
-    """Pad on the right with 0, which the loss ignores."""
-    return tuple(pad_sequence(list(x), batch_first=True) for x in zip(*batch))
+    """
+    Pad on the right with 0, which the loss ignores. Lengths go up in steps of 64, because on a Mac
+    PyTorch builds a GPU program for every new length and keeps them all: 6 GB after four epochs.
+    """
+    tokens, slots, targets = (pad_sequence(list(x), batch_first=True) for x in zip(*batch))
+    extra = -tokens.size(1) % 64
+    return F.pad(tokens, (0, extra)), F.pad(slots, (0, 0, 0, extra)), F.pad(targets, (0, extra))
 
 
 class SongSampler(Sampler):
