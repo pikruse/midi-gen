@@ -1,0 +1,6 @@
+torch>=2.5
+numpy
+symusic==0.5.9
+pillow
+wandb
+pytest

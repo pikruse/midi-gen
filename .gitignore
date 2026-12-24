@@ -1,7 +1,13 @@
 *.mid
+*.midi
+*.npz
+*.pt
 *.pyc
 tmp/*
+data/*
 checkpoints/*
 wandb/*
+.venv/
+.pytest_cache/
 .DS_Store
 __pycache__/
