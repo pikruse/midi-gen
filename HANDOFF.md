@@ -38,11 +38,11 @@ Held-out loss is on the same 83 songs of Peter's every time, so these can be com
 | Bass hits per bar | 3.2 | 2.8 | 3.0 |
 | Lead hits on 1/16 syncopation | 16% | 11% | 14% |
 | Second line hits on 1/16 syncopation | 16% | 9% | 15% |
-| Lead repeating the same note | 14% | 26% | **24%** |
+| Lead repeating the same note | 14% | 26% | 24% |
 | Notes in key, worst loop | 88% | 68% | 100% |
 | Bass playing its first 4 bars twice | 78% | not measured | 66%, or 25% with `--vary bass=2` |
 
-Leads that repeat the same note are the one thing that hasn't improved. Except for the last row, every loop was merged and split again with `split_voices`, because `better-training` didn't write separate parts. Measure a new model the same way before comparing.
+Except for the last row, every loop was merged and split again with `split_voices`, because `better-training` didn't write separate parts. Measure a new model the same way before comparing. The splitting also makes leads look more repetitive than they are: in the lead `part-aware-6` wrote, 18% of notes repeat the one before.
 
 ## Things worth knowing
 
@@ -62,8 +62,7 @@ Leads that repeat the same note are the one thing that hasn't improved. Except f
 ## Next steps
 
 1. Get Peter's verdict on the loops in `data/output/part-aware-6`.
-2. Work on leads that repeat the same note.
-3. Train `part-aware-6` again with another `--seed`, about 22 minutes on Peter's Mac. That shows how much of the gap between runs is luck.
-4. Look for more loops by producers close to Peter's style. Per loop, they helped more than famous songs did.
-5. Check whether part attention earns its place (`part_attention=False` in `ModelConfig`). The model as a whole beat a plain transformer on the same data (3.47 against 3.63 held-out loss per note), but this comparison never finished.
-6. Then tune dropout and size. `d_model=256`, 4 layers and dropout 0.2 were starting guesses.
+2. Train `part-aware-6` again with another `--seed`, about 22 minutes on Peter's Mac. That shows how much of the gap between runs is luck.
+3. Look for more loops by producers close to Peter's style. Per loop, they helped more than famous songs did.
+4. Check whether part attention earns its place (`part_attention=False` in `ModelConfig`). The model as a whole beat a plain transformer on the same data (3.47 against 3.63 held-out loss per note), but this comparison never finished.
+5. Then tune dropout and size. `d_model=256`, 4 layers and dropout 0.2 were starting guesses.
