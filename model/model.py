@@ -8,6 +8,8 @@ import torch.nn.functional as F
 
 N_KINDS, N_PARTS, N_BARS, N_STEPS = 7, 6, 8, 96  # see utils/language.py
 LOOKS = slice(7, 13)                             # slot columns that hold tokens from other places in the loop
+PREVIOUS = 13
+REACH = 24                                       # intervals up to two octaves each way
 
 
 @dataclass
@@ -20,6 +22,9 @@ class ModelConfig:
     slots: str = "all"        # none | where | all
     part_attention: bool = True
     shared_traits: bool = True
+    intervals: bool = False
+    first_pitch: int = 0
+    n_pitches: int = 0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -76,6 +81,12 @@ class LoopTransformer(nn.Module):
         self.drop = nn.Dropout(config.dropout)
         self.blocks = nn.ModuleList(Block(config) for _ in range(config.n_layers))
         self.norm = nn.LayerNorm(d)
+        if config.intervals:
+            # How likely each interval is from seven reference notes, and how likely each looked-up token is to come back.
+            self.interval = nn.Linear(d, 7 * (2 * REACH + 1))
+            self.again = nn.Linear(d, 6)
+            steps = torch.arange(config.n_pitches)
+            self.register_buffer("steps", (steps[None] - steps[:, None]).clamp(-REACH, REACH) + REACH, persistent=False)
         self.register_buffer("one_hot", torch.eye(N_PARTS), persistent=False)
         self.register_buffer("note_names", (torch.arange(4096)[:, None] >> torch.arange(12) & 1).float(), persistent=False)
         n = d // config.n_heads // 4
@@ -85,6 +96,9 @@ class LoopTransformer(nn.Module):
         for block in self.blocks:
             for layer in (block.proj, block.mlp[2]):
                 nn.init.normal_(layer.weight, std=0.02 / (2 * config.n_layers) ** 0.5)
+        if config.intervals:
+            for layer in (self.interval, self.again):
+                nn.init.zeros_(layer.weight)
 
     @staticmethod
     def _init(m):
@@ -125,5 +139,22 @@ class LoopTransformer(nn.Module):
         for i, block in enumerate(self.blocks):
             x, c = block(x, turn_q, turn_k, part, own_part, causal, None if caches is None else caches[i])
             new.append(c)
-        logits = F.linear(self.norm(x), table)
+        h = self.norm(x)
+        logits = F.linear(h, table)
+        if self.config.intervals:
+            logits = logits + self._relative(h, slots, logits)
         return logits.masked_fill(~self.legal_kinds[slots[..., 0]], -1e4), new
+
+    def _relative(self, h, slots, like):
+        """Scores for moving by an interval from notes nearby, and for repeating a token from elsewhere in the loop."""
+        c, (batch, seq, _) = self.config, h.shape
+        looks = slots[..., LOOKS]
+        again = torch.zeros_like(like).scatter_add(2, looks, self.again(h).to(like.dtype) * (looks > 0))
+        reference = torch.cat([looks, slots[..., PREVIOUS:PREVIOUS + 1]], dim=-1) - c.first_pitch
+        is_pitch = (reference >= 0) & (reference < c.n_pitches)
+        moves = self.interval(h).view(batch, seq, 7, -1)
+        steps = F.embedding(reference.clamp(0, c.n_pitches - 1), self.steps.float()).long()
+        scores = (moves.gather(3, steps) * is_pitch[..., None]).sum(2)
+        padded = torch.zeros_like(like)
+        padded[..., c.first_pitch:c.first_pitch + c.n_pitches] = scores.to(like.dtype)
+        return again + padded

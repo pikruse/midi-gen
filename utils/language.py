@@ -53,6 +53,7 @@ class Slot(NamedTuple):
     bass: int            # what the bass, chords and lead are doing here: their rhythm in this
     chords: int          # beat when choosing rhythm, their sounding pitch when choosing notes
     lead: int
+    previous: int        # the pitch this part played last
 
 
 def to_c(key: int) -> int:
@@ -259,13 +260,14 @@ class Scribe:
 
     def slot(self) -> Slot:
         if self.kind in (CONTROL, PART, BUSY):
-            return Slot(self.kind, self.part if self.kind == BUSY else 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            return Slot(self.kind, self.part if self.kind == BUSY else 0, *[0] * (len(Slot._fields) - 2))
         step, part = self.step, self.part
         time = self.bar * BAR + step
         cell = time // GRID
         back = [self._back(c, step) for c in COPIES]
         around = [self._around(p, cell) if p != part else 0 for p in (1, 2, 3)]
-        return Slot(self.kind, part, self.bar, step, time, int(self.harmony[cell]), int(self.melody[cell]), *back, *around)
+        previous = self.stack[-1] if self.kind == STACK else self.previous
+        return Slot(self.kind, part, self.bar, step, time, int(self.harmony[cell]), int(self.melody[cell]), *back, *around, previous)
 
     def _back(self, distance: int, step: int) -> int:
         """The token this part had in this spot some bars ago."""
@@ -331,6 +333,7 @@ class Scribe:
         elif self.kind in (CONTROL, PART):
             self.kind, self.part, self.bar = BUSY, token - lang.part0 + 1, 0
             self.bars: List[dict] = []
+            self.previous = 0
             self.parts.append((PART_NAMES[self.part - 1], self.bars))
             # What the finished parts are playing. The bass and chords hear each other but not themselves.
             self.harmony = self.names[1] | self.names[2] if self.part > 2 else self.names[3 - self.part].copy()
@@ -357,7 +360,7 @@ class Scribe:
             self.stack.append(token)
         else:
             self.hits[self.hits_left.pop(0)] = (self.stack, token)
-            self.kind = PITCH
+            self.kind, self.previous = PITCH, self.stack[0]
             if not self.hits_left:
                 self._finish_bar(self.rhythm, self.hits)
 
@@ -373,6 +376,8 @@ class Scribe:
             self.names[part, cells] |= bits
             if part <= 3:
                 self.top[part, cells] = pitches[0] if part == 1 else pitches[-1]
+        if hits:
+            self.previous = hits[max(hits)][0][0]
         if part <= 3:
             self.rhythm_of.setdefault(part, []).append(rhythm)
         self.bar, self.beat, self.kind = self.bar + 1, 0, BAR_START
