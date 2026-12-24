@@ -15,13 +15,13 @@ Context for whoever picks this up next. The README covers how to use everything.
 
 | | Done | Checked how |
 |---|---|---|
-| W&B logging | Yes | Offline runs, then his live run |
+| W&B logging | Yes | Offline runs, then his live run. My earlier runs are in his `wandb/` folder, ready for `wandb sync` |
 | FL Studio data | Yes: 1,565 loops from 862 songs | Note for note against Runout's reader on 8 projects |
 | Splitting one-track MIDIs into parts | Yes | 155 voices that also had their own FL channel: 94-97% of a voice's notes stay together |
 | Part-aware model | Yes | Held-out loss per note 3.47, against 3.63 for a plain transformer on the same data |
 | Staying in key | Guaranteed when generating | Tests, even with random weights. `--chromatic` turns it off |
 | Bass bounce and melody rhythm | **Unproven** | Needs the full run, then `utils/feel.py` |
-| Mac GPU | **Unproven** | His run is the first test |
+| Mac GPU | Yes, about 30 seconds an epoch | His run is using it |
 
 ## What the last model got wrong
 
