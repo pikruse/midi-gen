@@ -58,6 +58,21 @@ def measure(parts: Parts, key: int) -> Dict[str, float]:
     return {k: float(v) for k, v in found.items()}
 
 
+def variety(parts: Parts, name: str = "bass") -> Dict[str, float]:
+    """How much a part changes as it goes. Kept apart from measure(), so distances stay comparable with older runs."""
+    bars = [[] for _ in range(8)]
+    for start, length, pitch in next((notes for n, notes in parts if n == name), []):
+        if start < 8 * BAR:  # a late note can round into bar 9
+            bars[start // BAR].append((start % BAR, length, pitch))
+    bars = [tuple(sorted(b)) for b in bars]
+    played = [b for b in bars if b]
+    if len(played) < 2:
+        return {}
+    return {f"{name}/bars that are new": float(np.mean([b not in played[:i] for i, b in enumerate(played) if i])),
+            f"{name}/second half repeats": float(bars[:4] == bars[4:]),
+            f"{name}/different notes": float(len({p % 12 for b in played for _, _, p in b}))}
+
+
 def summarize(loops: Sequence[Dict[str, float]]) -> Dict[str, Tuple[float, float]]:
     """Mean and spread of every measurement."""
     names = [n for n in dict.fromkeys(k for loop in loops for k in loop)]

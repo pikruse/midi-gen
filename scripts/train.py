@@ -11,6 +11,7 @@ import sys
 import time
 from collections import defaultdict
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -25,8 +26,8 @@ from model.model import ModelConfig
 from utils.checkpoint import build_model, load_model, read_checkpoint, save_checkpoint
 from utils.compose import Plan, write_loops
 from utils.dataset import LoopDataset, SongSampler, collate
-from utils.feel import distance, measure, summarize
-from utils.language import KINDS, PITCH, STACK, Language
+from utils.feel import distance, measure, summarize, variety
+from utils.language import KINDS, PITCH, PITCHES, STACK, Language
 from utils.loops import load_loops, to_score
 from utils.parts import KEYS
 
@@ -81,7 +82,7 @@ def fullest_per_song(loops):
     return [max(versions, key=lambda l: len(l.notes())) for versions in songs.values()]
 
 
-def log_samples(wandb, model, language, real, folder: Path, n: int = 24, show: int = 4) -> dict:
+def log_samples(wandb, model, language, real, varied, folder: Path, n: int = 24, show: int = 4) -> dict:
     """Write loops, measure how they feel next to the real songs, and keep a few as MIDIs and drawings."""
     from utils.preview import draw
     rng = random.Random(0)  # the same keys and tempos every time, so checks can be compared
@@ -91,6 +92,7 @@ def log_samples(wandb, model, language, real, folder: Path, n: int = 24, show: i
     loops = [s.notes(key) for s, (key, _) in zip(write_loops(writer, language, plans), asks)]
     made = summarize([measure(parts, key) for parts, (key, _) in zip(loops, asks)])
     results = {"feel/distance from your songs": distance(made, real)}
+    made |= summarize([variety(parts) for parts in loops])
     results |= {f"feel/{name}": mean for name, (mean, _) in made.items()}
     folder.mkdir(parents=True, exist_ok=True)
     for i, (parts, (key, bpm)) in enumerate(list(zip(loops, asks))[:show]):
@@ -99,7 +101,7 @@ def log_samples(wandb, model, language, real, folder: Path, n: int = 24, show: i
         if wandb:
             wandb.save(str(path), base_path=str(folder.parent.parent), policy="now")
     if wandb:
-        rows = [[name, round(real[name][0], 3), round(made[name][0], 3)] for name in real if name in made]
+        rows = [[name, round(mean, 3), round(made[name][0], 3)] for name, (mean, _) in (real | varied).items() if name in made]
         results["feel/table"] = wandb.Table(columns=["measure", "your songs", "model"], data=rows)
         results["samples/piano rolls"] = [wandb.Image(draw(parts, f"loop {i + 1}, {bpm} BPM"))
                                           for i, (parts, (_, bpm)) in enumerate(zip(loops, asks))][:show]
@@ -130,21 +132,27 @@ def train(args):
         model, language = load_model(starting)
     else:
         language = Language.from_loops(train_loops, args.min_songs_per_tag)
+        intervals = dict(intervals=True, first_pitch=language.pitch0, n_pitches=len(PITCHES)) if args.intervals else {}
         model = build_model(ModelConfig(vocab_size=len(language), d_model=args.d_model, n_heads=args.n_heads,
-                                        n_layers=args.n_layers, dropout=args.dropout), language)
+                                        n_layers=args.n_layers, dropout=args.dropout, **intervals), language)
     model.to(device).train()
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model parameters: {n_params:,} | vocabulary: {len(language)}")
     print(f"Styles: {', '.join(language.styles) or 'none'} | producers: {', '.join(language.producers) or 'none'}")
 
-    others = load_loops(args.extra_data) if args.extra_data else []
+    others = []
+    for path in args.extra_data or []:
+        first_free = 1 + max(l.song for l in loops + others)
+        others += [replace(l, song=l.song + first_free) for l in load_loops(path)]
+    pop = [l for l in others if l.source == "pop"]
     if others:
-        print(f"Also learning from {len(others)} loops by other people, from {len({l.song for l in others})} songs")
+        print(f"Also learning from {len(others)} loops by other people, from {len({l.song for l in others})} songs"
+              + (f". {len(pop)} are from {len({l.song for l in pop})} famous songs, which give one each per epoch" if pop else ""))
     train_data = LoopDataset(train_loops + others, language)
     train_loader = DataLoader(train_data, batch_sampler=SongSampler(train_data, args.batch_size), collate_fn=collate)
     val_data = LoopDataset(sorted(held_out, key=lambda l: len(l.notes())), language, train=False)
     val_loader = DataLoader(val_data, batch_size=args.batch_size, collate_fn=collate)
-    real = summarize([measure(l.named_parts(), l.key) for l in loops])
+    real, varied = summarize([measure(l.named_parts(), l.key) for l in loops]), summarize([variety(l.named_parts()) for l in loops])
 
     # Schedule: short warmup, then cosine decay to 5% of the peak rate
     total_steps = args.epochs * len(train_loader)
@@ -170,7 +178,7 @@ def train(args):
         run = wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.run_name,
                          id=resumed.get("wandb_id") if resumed else None, resume="allow" if resumed else None,
                          config={**vars(args), **model.config.to_dict(), "n_params": n_params, "train_loops": len(train_loops),
-                                 "train_songs": n_songs, "held_out_songs": len(held_out), "extra_loops": len(others)})
+                                 "train_songs": n_songs, "held_out_songs": len(held_out), "extra_loops": len(others), "pop_loops": len(pop)})
         wandb.define_metric("epoch")
         for group in ("held-out/*", "feel/*", "samples/*"):
             wandb.define_metric(group, step_metric="epoch")
@@ -218,7 +226,7 @@ def train(args):
             save_checkpoint(out_dir / f"model_epoch{epoch}.pt", model, language, epoch=epoch, results=state["results"])
 
         if args.sample_every and (epoch % args.sample_every == 0 or last):
-            results |= log_samples(wandb, model, language, real, out_dir / "samples" / f"epoch {epoch}")
+            results |= log_samples(wandb, model, language, real, varied, out_dir / "samples" / f"epoch {epoch}")
             line += f" | {results['feel/distance from your songs']:.2f} from your songs"
         print(line, flush=True)
         if wandb:
@@ -239,7 +247,7 @@ def train(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Train the loop model", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--data", default=str(PROJECT_ROOT / "data" / "loops.jsonl.gz"), help="Made by prepare.py")
-    parser.add_argument("--extra_data", help="More loops to learn from, by anyone. The vocabulary and the held-out songs still come from --data")
+    parser.add_argument("--extra_data", nargs="+", help="More loops to learn from, by anyone. The vocabulary and the held-out songs still come from --data")
     parser.add_argument("--min_songs_per_tag", type=int, default=5, help="Ignore styles and producers rarer than this")
 
     model = parser.add_argument_group("model")
@@ -247,6 +255,7 @@ if __name__ == "__main__":
     model.add_argument("--n_heads", type=int, default=4)
     model.add_argument("--n_layers", type=int, default=4)
     model.add_argument("--dropout", type=float, default=0.2)
+    model.add_argument("--intervals", action="store_true", help="Also score notes by how far they move from the notes around them")
 
     run = parser.add_argument_group("training")
     run.add_argument("--init_from", help="Start from another checkpoint's weights, with its size and vocabulary")

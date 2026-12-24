@@ -8,7 +8,7 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(PROJECT_ROOT))
 
-from utils.loops import collect, load_loops, only_others, save_loops, to_score
+from utils.loops import as_pop, collect, has_varied_bass, load_loops, only_others, save_loops, to_score
 
 # gen1.mid, gen_2.mid, ... are this model's own output. Training on it feeds its mistakes back in.
 DEFAULT_EXCLUDE = r"^gen[ _-]?\d+\b"
@@ -21,13 +21,18 @@ if __name__ == "__main__":
     parser.add_argument("--exclude", default=DEFAULT_EXCLUDE, help="Skip MIDIs whose name matches this regex")
     parser.add_argument("--val_percent", type=float, default=10, help="Percent of songs to hold out of training")
     parser.add_argument("--others_of", help="The folders hold other people's music, to learn from alongside the songs in this file")
+    parser.add_argument("--pop", action="store_true", help="The folders hold famous songs. Keep only stretches with a bassline that moves and changes")
     args = parser.parse_args()
+    if args.pop and not args.others_of:
+        raise SystemExit("--pop needs --others_of data/loops.jsonl.gz, so none of it is mistaken for your music")
     if args.others_of and Path(args.out).expanduser().resolve() == Path(args.others_of).expanduser().resolve():
         raise SystemExit("--out would overwrite your own songs. Try --out data/others.jsonl.gz")
 
-    loops = collect(args.data_path, args.exclude, 0 if args.others_of else args.val_percent)
+    loops = collect(args.data_path, args.exclude, 0 if args.others_of else args.val_percent, has_varied_bass if args.pop else None)
     if args.others_of:
         loops = only_others(loops, load_loops(args.others_of))
+    if args.pop:
+        loops = [as_pop(loop) for loop in loops]
     if not loops:
         raise SystemExit("No usable loops found.")
     save_loops(loops, args.out)

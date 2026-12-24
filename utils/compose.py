@@ -5,7 +5,7 @@ from typing import Dict, Iterator, List, Optional, Tuple
 import numpy as np
 import torch
 
-from utils.language import BUSY_LEVELS, PART, PITCH, STACK, Language, Scribe, Slot, to_c
+from utils.language import BAR_START, PART, PITCH, STACK, Language, Scribe, Slot, to_c
 from utils.loops import PART_NAMES
 from utils.parts import Note
 
@@ -20,6 +20,7 @@ class Plan:
     controls: List[int] = field(default_factory=list)                 # from Language.control_tokens
     keep: List[Tuple[str, List[int]]] = field(default_factory=list)   # finished parts, from Language.encode_part
     busy: Dict[str, int] = field(default_factory=dict)                # part -> level, 1 to 4
+    vary: Dict[str, float] = field(default_factory=dict)              # part -> how hard to discourage copying an earlier bar
     openings: Dict[str, List[int]] = field(default_factory=dict)      # part -> encoded part to start from
     opening_bars: int = 0                                             # how many bars of it to use
 
@@ -53,9 +54,14 @@ def _script(scribe: Scribe, plan: Plan, lang: Language) -> Iterator[Optional[int
 
 
 @torch.no_grad()
-def write_loops(model, lang: Language, plans: List[Plan], temperature: float = 1.0, top_p: float = 0.95,
+def write_loops(model, lang: Language, plans: List[Plan], temperature: float = 1.1, top_p: float = 0.95,
                 stay_in_key: bool = True) -> List[Scribe]:
-    """Write one loop per plan. Scribe.notes(key) turns each into notes."""
+    """
+    Write one loop per plan. Scribe.notes(key) turns each into notes.
+
+    top_p drops the least likely pitches and lengths, which are mostly wrong notes. Rhythms are left alone: offbeat
+    ones are many and each is rare, so a cutoff there takes the syncopation out (4% of lead notes, 15% in my songs).
+    """
     model.eval()
     device = next(model.parameters()).device
     scribes = [Scribe(lang) for _ in plans]
@@ -73,7 +79,12 @@ def write_loops(model, lang: Language, plans: List[Plan], temperature: float = 1
                 for row, scribe, c in zip(legal, scribes, chosen):
                     if c is None and scribe.kind in (PITCH, STACK):
                         row[lang.pitch0:lang.control0] &= lang.pitches_in_key[lang.pitch0:lang.control0]
-            picked = _sample(logits[:, -1].float(), torch.from_numpy(legal).to(device), temperature, top_p).tolist()
+            scores = logits[:, -1].float()
+            for row, (scribe, plan) in enumerate(zip(scribes, plans)):
+                if scribe.kind == BAR_START and scribe.part:
+                    scores[row, lang.copy0:lang.rest] -= plan.vary.get(PART_NAMES[scribe.part - 1], 0)
+            cutoff = torch.tensor([[top_p if s.kind in (PITCH, STACK) else 1.0] for s in scribes], device=device)
+            picked = _sample(scores, torch.from_numpy(legal).to(device), temperature, cutoff).tolist()
             chosen = [p if c is None else c for p, c in zip(picked, chosen)]
         elif caches is not None:
             _, caches = model(tokens[:, :t], slots[:, :t], caches)
@@ -97,7 +108,7 @@ def write_loops(model, lang: Language, plans: List[Plan], temperature: float = 1
     return scribes
 
 
-def _sample(logits, legal, temperature: float, top_p: float):
+def _sample(logits, legal, temperature: float, top_p):
     logits = (logits / temperature).masked_fill(~legal, float("-inf"))
     ordered, order = logits.sort(dim=-1, descending=True)
     probs = ordered.softmax(dim=-1)

@@ -60,8 +60,8 @@ class LoopDataset(Dataset):
         targets = np.array(tokens[1:], dtype=np.int64)
         targets[:len(prefix) - 1] = lang.pad  # controls are given, not predicted
         slots[len(prefix) - 1, 0] = PART
-        if shuffled:
-            targets[slots[:, 0] == PART] = lang.pad  # a random order says nothing about what comes next
+        if shuffled or loop.source == "pop":
+            targets[slots[:, 0] == PART] = lang.pad  # a random order, or a few parts of many, says nothing about what comes next
         return torch.tensor(tokens[:-1]), torch.from_numpy(slots), torch.from_numpy(targets)
 
 
@@ -78,21 +78,22 @@ def collate(batch):
 class SongSampler(Sampler):
     """
     Batches of similar length. Each pass takes a few loops from every song, so one
-    with 30 saved versions doesn't drown out the rest.
+    with 30 saved versions doesn't drown out the rest. Famous songs give one each.
     """
 
     def __init__(self, dataset: LoopDataset, batch_size: int, per_song: int = 3):
-        self.lengths, self.batch_size, self.per_song = dataset.lengths, batch_size, per_song
-        self.songs = defaultdict(list)
+        self.lengths, self.batch_size = dataset.lengths, batch_size
+        self.songs, self.take = defaultdict(list), {}
         for i, loop in enumerate(dataset.loops):
             self.songs[loop.song].append(i)
-        self.n = sum(min(len(v), per_song) for v in self.songs.values())
+            self.take[loop.song] = 1 if loop.source == "pop" else per_song
+        self.n = sum(min(len(v), self.take[song]) for song, v in self.songs.items())
 
     def __len__(self) -> int:
         return -(-self.n // self.batch_size)
 
     def __iter__(self):
-        order = [i for v in self.songs.values() for i in random.sample(v, min(len(v), self.per_song))]
+        order = [i for song, v in self.songs.items() for i in random.sample(v, min(len(v), self.take[song]))]
         random.shuffle(order)
         chunk = self.batch_size * 16
         order = [i for c in range(0, len(order), chunk) for i in sorted(order[c:c + chunk], key=self.lengths.__getitem__)]

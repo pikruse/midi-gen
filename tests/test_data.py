@@ -1,12 +1,16 @@
+import io
 import random
+import tarfile
 import zipfile
 
 import pytest
 
 from helpers import BAR, EIGHTH, example_loop, example_parts, make_flp, write_midi
+from scripts.get_pop import unpack
 from scripts.prepare import DEFAULT_EXCLUDE
 from utils.flp import PLUGIN, SAMPLER, find_projects, read_project
-from utils.loops import collect, group_versions, hold_out, load_loops, loops_from_midi, loops_from_project, only_others, save_loops, to_score
+from utils.loops import (as_pop, collect, group_versions, has_varied_bass, hold_out, load_loops, loops_from_midi, loops_from_project,
+                         only_others, save_loops, to_score)
 from utils.metadata import parse_filename, parse_title
 from utils.parts import assemble, detect_key, split_voices
 
@@ -155,3 +159,39 @@ def test_other_peoples_loops_leave_out_drums_and_your_songs():
     kept = only_others(theirs + [yours_again], yours)
     assert [l.path for l in kept] == ["others/some drumkit/chatter.mid", "others/hatch.mid"]
     assert not any("prod_pk" in l.producers for l in kept) and yours[0].producers == ["prod_pk"]
+
+
+def test_basslines_from_famous_songs():
+    def song(change=lambda bar, notes: notes, **kwargs):
+        """A walking bass on A and F. The key is C major / A minor."""
+        bars = [change(bar, [45, 52, 45, 43] if bar % 2 == 0 else [41, 45, 48, 40]) for bar in range(8)]
+        bass = [(bar * BAR + i * 2 * EIGHTH, EIGHTH, p) for bar, notes in enumerate(bars) for i, p in enumerate(notes)]
+        return example_loop(3, **{**dict(shift=-3, bass=bass), **kwargs})
+
+    ending = lambda bar, notes: [41, 40, 38, 40] if bar == 7 else notes
+    assert has_varied_bass(song(ending))
+    assert not has_varied_bass(song())                                                              # the second half is the same
+    assert not has_varied_bass(song(lambda bar, notes: [n + 3 for n in notes] if bar >= 4 else notes))      # or a different bassline
+    assert not has_varied_bass(song(lambda bar, notes: ending(bar, notes[:1] * 4)))                 # hammers one note
+    assert not has_varied_bass(song(lambda bar, notes: ending(bar, [48, 45, 48, 43])))              # sits on C, so it sounds major
+    assert not has_varied_bass(song(ending, chords=[]))
+
+    kept = as_pop(song(ending))
+    assert kept.source == "pop" and [name for name, _ in kept.named_parts()] == ["bass", "chords", "lead"]
+
+
+def test_collecting_famous_songs(tmp_path):
+    def add(tar, name, size, start=b"MThd"):
+        file = tarfile.TarInfo(name)
+        file.size = size
+        tar.addfile(file, io.BytesIO(start.ljust(size, b"x")))
+
+    with tarfile.open(tmp_path / "songs.tar.gz", "w:gz") as tar:
+        for name, size in (("ABBA/Waterloo.mid", 6000), ("ABBA/Waterloo.1.mid", 9000), ("ABBA/Waterloo.2.mid", 7000), ("ABBA/SOS (live).mid", 6000),
+                           ("Someone Else/Song.mid", 6000), ("ABBA/tiny.mid", 100), ("ABBA/../../escape.mid", 6000)):
+            add(tar, f"clean_midi/{name}", size)
+        add(tar, "clean_midi/ABBA/Not music.mid", 6000, b"<html>")
+    unpack(tmp_path / "songs.tar.gz", tmp_path / "out", ["abba"])
+    assert {f.name: f.stat().st_size for f in (tmp_path / "out").iterdir()} == {
+        "ABBA - waterloo~0.mid": 9000, "ABBA - waterloo~1.mid": 7000, "ABBA - sos~0.mid": 6000}  # the two fullest versions
+    assert not list(tmp_path.glob("escape*"))

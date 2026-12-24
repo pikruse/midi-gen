@@ -6,8 +6,9 @@ import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
+import numpy as np
 import symusic
 
 from utils.flp import Project, find_projects, is_melodic, read_project
@@ -24,7 +25,7 @@ FL_DEFAULT_TEMPO = 140  # FL writes this when the tempo was never set, so on its
 @dataclass
 class Loop:
     name: str
-    source: str                          # "midi" or "flp"
+    source: str                          # "midi", "flp" or "pop"
     path: str
     key: int
     bass: List[Note]
@@ -264,15 +265,43 @@ def only_others(loops: List[Loop], yours: List[Loop]) -> List[Loop]:
             for l in together[len(yours):] if l.song not in taken]
 
 
+### BASSLINES FROM FAMOUS SONGS ###
+def has_varied_bass(loop: Loop) -> bool:
+    """
+    True for stretches of a song worth learning a bassline from. The bass moves, leans minor like my songs,
+    and changes in the second half while staying the same bassline.
+    """
+    if not loop.bass or not loop.chords or in_key(loop.notes(), loop.key) < 0.95:
+        return False
+    line, time_on = {}, Counter()
+    for start, length, pitch in loop.bass:
+        line[start] = min(pitch, line.get(start, pitch))
+        time_on[(pitch - loop.key) % 12] += length
+    starts, bars = sorted(line), {s // BAR for s in line}
+    first, second = ({(round(s % (LOOP // 2) / 6), p) for s, _, p in loop.bass if (s >= LOOP // 2) == late} for late in (False, True))
+    return (len(bars) >= 7 and 1.5 <= len(starts) / len(bars) <= 8
+            and np.mean([line[a] == line[b] for a, b in zip(starts, starts[1:])]) < 0.5
+            and time_on[9] > time_on[0]  # more time on A than C, with everything moved to C major / A minor
+            and 0.3 <= len(first & second) / len(first | second) < 1)
+
+
+def as_pop(loop: Loop) -> Loop:
+    """Just the bass, chords and lead. The strings and guitars around them aren't what we're after."""
+    return replace(loop, source="pop", lines=loop.lines[:1])
+
+
 ### LOADING FOLDERS, SAVING AND EXPORTING ###
-def collect(paths: Sequence[str], exclude: Optional[str] = None, val_percent: float = 10) -> List[Loop]:
-    """Every loop in these folders' MIDI files and FL projects."""
+def collect(paths: Sequence[str], exclude: Optional[str] = None, val_percent: float = 10,
+            only: Optional[Callable[[Loop], bool]] = None) -> List[Loop]:
+    """Every loop in these folders' MIDI files and FL projects, or only those that pass a test."""
     skipped, loops, counts = Counter(), {}, Counter()
 
     def keep(new):
         for loop in new:
             same = (loop.source, _content_id(loop.notes()))
-            if same in loops:
+            if only and not only(loop):
+                skipped["loops that didn't pass the test"] += 1
+            elif same in loops:
                 skipped["duplicate loops"] += 1
             else:
                 loops[same] = loop

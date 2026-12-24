@@ -8,24 +8,29 @@ import torch
 
 from helpers import EIGHTH, example_loop, example_parts, write_midi
 from model.model import ModelConfig
-from scripts.generate import parse_busy, parse_key
+from scripts.generate import parse_key, parse_levels
 from utils import compose
 from utils.checkpoint import build_model, load_model, read_checkpoint, save_checkpoint
 from utils.compose import Plan, write_loops
 from utils.dataset import LoopDataset, SongSampler, collate
-from utils.feel import distance, measure, summarize
-from utils.language import (BAR_START, BEAT_RHYTHM, KINDS, PART, PITCH, STACK, Language, Scribe, busyness, to_c)
+from utils.feel import distance, measure, summarize, variety
+from utils.language import (BAR_START, BEAT_RHYTHM, KINDS, PART, PITCH, PITCHES, STACK, Language, Scribe, Slot, busyness, to_c)
 from utils.loops import save_loops
 from utils.parts import BAR, KEYS, in_key
 from utils.preview import COLORS, draw
 
 LOOPS = [example_loop(i, shift=i % 12 - 5) for i in range(24)]
 LANGUAGE = Language.from_loops(LOOPS)
+INTERVALS = dict(intervals=True, first_pitch=LANGUAGE.pitch0, n_pitches=len(PITCHES))
 
 
 def tiny_model(**kwargs):
     torch.manual_seed(0)
-    return build_model(ModelConfig(len(LANGUAGE), **{**dict(d_model=32, n_heads=2, n_layers=2, dropout=0.0), **kwargs}), LANGUAGE).eval()
+    model = build_model(ModelConfig(len(LANGUAGE), **{**dict(d_model=32, n_heads=2, n_layers=2, dropout=0.0), **kwargs}), LANGUAGE).eval()
+    if model.config.intervals:  # these start at zero, where mistakes in them wouldn't show
+        for layer in (model.interval, model.again):
+            torch.nn.init.normal_(layer.weight, std=0.1)
+    return model
 
 
 def write(tokens):
@@ -123,23 +128,51 @@ def test_songs_with_many_versions_dont_take_over():
     assert sum(i < 30 for i in chosen) == 3 and len(chosen) == 3 + 23
 
 
+def test_famous_songs_give_one_loop_each_and_dont_say_what_comes_next():
+    pop = [example_loop(i, song=99, source="pop") for i in range(6)]
+    data = LoopDataset(LOOPS + pop, LANGUAGE, shuffle_parts=0)
+    chosen = [i for b in SongSampler(data, 4) for i in b]
+    assert sum(i >= len(LOOPS) for i in chosen) == 1 and len(chosen) == len(LOOPS) + 1
+    for i, taught in ((0, True), (len(LOOPS), False)):
+        _, slots, targets = data[i]
+        assert bool((targets[slots[:, 0] == PART] != 0).any()) == taught and (targets[slots[:, 0] == PITCH] != 0).all()
+
+
 # --- model ---
-def test_model_never_sees_the_future_or_the_padding():
-    model = tiny_model()
+@pytest.mark.parametrize("options", [{}, INTERVALS], ids=["plain", "intervals"])
+def test_model_never_sees_the_future_or_the_padding(options):
+    model = tiny_model(**options)
     tokens, slots, _ = collate([LoopDataset(LOOPS, LANGUAGE, train=False)[0]])
     changed, changed_slots = tokens.clone(), slots.clone()
     changed[0, 50:], changed_slots[0, 50:] = 0, 0
     assert torch.allclose(model(tokens, slots)[0][:, :50], model(changed, changed_slots)[0][:, :50], atol=1e-4)
 
 
-def test_writing_step_by_step_matches_a_full_pass():
-    model = tiny_model()
+@pytest.mark.parametrize("options", [{}, INTERVALS], ids=["plain", "intervals"])
+def test_writing_step_by_step_matches_a_full_pass(options):
+    model = tiny_model(**options)
     tokens, slots, _ = collate([LoopDataset(LOOPS, LANGUAGE, train=False)[i] for i in (0, 1)])
     full = model(tokens, slots)[0]
     _, caches = model(tokens[:, :30], slots[:, :30])
     for t in range(31, 60):
         logits, caches = model(tokens[:, :t], slots[:, :t], caches)
         assert torch.allclose(logits[:, 0], full[:, t - 1], atol=1e-3)
+
+
+def test_intervals_follow_the_notes_around():
+    """A liking for "a fifth above the bass" must favor that note, wherever the bass is."""
+    model, bass_column = tiny_model(**INTERVALS), 3  # after the three looks back
+    for layer in (model.interval, model.again):
+        torch.nn.init.zeros_(layer.weight), torch.nn.init.zeros_(layer.bias)
+    before = lambda *slot: model(torch.tensor([[LANGUAGE.bos]]), torch.tensor([[slot]]))[0][0, 0]
+    for bass in (40, 45):
+        slot = Slot(PITCH, 3, 0, 0, 0, 0, 0, 0, 0, 0, LANGUAGE.pitch0 + bass - PITCHES[0], 0, 0, 0)
+        torch.nn.init.zeros_(model.interval.bias)
+        plain = before(*slot)
+        with torch.no_grad():
+            model.interval.bias.view(7, -1)[bass_column, 24 + 7] = 5.0
+        lift = before(*slot) - plain
+        assert lift.argmax() == LANGUAGE.pitch0 + bass + 7 - PITCHES[0] and (lift > 1).sum() == 1
 
 
 def test_an_untrained_model_still_writes_what_was_asked():
@@ -156,6 +189,28 @@ def test_an_untrained_model_still_writes_what_was_asked():
             assert in_key(notes, key) == 1  # locked to the key even with random weights
             assert all(0 <= s and s + l <= 8 * BAR and l > 0 for s, l, _ in notes)
     assert all(len({s for s, _, _ in part}) == len(part) for name, part in first.notes(0) if name == "lead")  # one note at a time
+
+
+def test_the_cutoff_is_for_notes_not_rhythms():
+    def choices(top_p):
+        torch.manual_seed(2)
+        bars = [bar for s in write_loops(tiny_model(), LANGUAGE, [Plan(["lead"])] * 8, top_p=top_p) for _, bars in s.parts for bar in bars]
+        return len({tuple(bar["rhythm"]) for bar in bars}), len({p for bar in bars for pitches, _ in bar["hits"].values() for p in pitches})
+
+    (rhythms, pitches), (strict_rhythms, strict_pitches) = choices(1.0), choices(0.0)
+    assert strict_rhythms > rhythms / 2 > 5 and strict_pitches < pitches / 2
+
+
+def test_vary_stops_a_part_from_copying_itself():
+    def copies(**vary):
+        torch.manual_seed(1)
+        scribes = write_loops(tiny_model(), LANGUAGE, [Plan(["bass", "lead"], vary=vary)] * 8)
+        return {name: sum(any(bar["hits"] is earlier["hits"] for earlier in bars[:i])
+                          for scribe in scribes for part, bars in scribe.parts if part == name for i, bar in enumerate(bars))
+                for name in ("bass", "lead")}
+
+    often, never = copies(bass=-4, lead=-4), copies(bass=100, lead=-4)  # below zero, so an untrained model copies a lot
+    assert often["bass"] > 10 and never["bass"] == 0 and never["lead"] > 10
 
 
 def test_your_parts_are_kept_exactly():
@@ -175,8 +230,9 @@ def test_continuing_from_the_first_bars():
         assert [n for n in notes if n[0] < 2 * BAR] == [n for n in mine if n[0] < 2 * BAR]
 
 
-def test_checkpoints_restore_the_model_and_reject_old_ones(tmp_path):
-    model = tiny_model(d_model=48)
+@pytest.mark.parametrize("options", [{}, INTERVALS], ids=["plain", "intervals"])
+def test_checkpoints_restore_the_model_and_reject_old_ones(tmp_path, options):
+    model = tiny_model(d_model=48, **options)
     save_checkpoint(tmp_path / "m.pt", model, LANGUAGE)
     loaded, language = load_model(read_checkpoint(tmp_path / "m.pt"))
     tokens, slots, _ = collate([LoopDataset(LOOPS, LANGUAGE, train=False)[0]])
@@ -205,8 +261,10 @@ def test_a_stopped_run_can_continue(tmp_path):
 
     # Other people's loops are learned from, but never measured on, and their rhythms don't join the vocabulary.
     save_loops([example_loop(i, song=100 + i, lines=[[(b * BAR + 1, 5, 60 + b) for b in range(8)]]) for i in range(5)], tmp_path / "others.jsonl.gz")
-    first = train("--epochs", 1, "--extra_data", tmp_path / "others.jsonl.gz")
-    assert "Training on 20 loops" in first and "holding out 4 songs" in first and "Also learning from 5 loops" in first
+    save_loops([example_loop(i, song=100 + i, source="pop") for i in range(3)], tmp_path / "pop.jsonl.gz")  # its song numbers clash with the others'
+    first = train("--epochs", 1, "--intervals", "--extra_data", tmp_path / "others.jsonl.gz", tmp_path / "pop.jsonl.gz")
+    assert "Training on 20 loops" in first and "holding out 4 songs" in first
+    assert "Also learning from 8 loops by other people, from 8 songs. 3 are from 3 famous songs" in first
     assert [1] not in torch.load(tmp_path / "model_last.pt", weights_only=True)["language"]["rhythms"]
     assert type(torch.load(tmp_path / "model_last.pt", weights_only=True)["best"]) is float
     again = train("--epochs", 2, "--resume", tmp_path / "model_last.pt")
@@ -255,10 +313,19 @@ def test_drawings_show_every_repeated_note():
         assert (np.diff(np.r_[0, drawn]) == 1).sum() == 8 * BAR // length
 
 
+def test_variety_counts_changes_in_a_part():
+    bass = [(bar * BAR, BAR, 40 + bar % 2) for bar in range(8)]
+    same, changed = variety([("bass", bass)]), variety([("bass", bass[:-1] + [(7 * BAR, BAR, 45)])])
+    assert same == {"bass/bars that are new": 1 / 7, "bass/second half repeats": 1, "bass/different notes": 2}
+    assert changed == {"bass/bars that are new": 2 / 7, "bass/second half repeats": 0, "bass/different notes": 3}
+    assert variety([("lead", bass)]) == {}
+    assert variety([("bass", bass + [(8 * BAR, 6, 50)])]) == same  # a late note that rounded into bar 9
+
+
 def test_options():
     assert parse_key("dsharpmin") == parse_key("D#m") == parse_key("Ebm") == parse_key("Gb")
     assert KEYS[parse_key("Am")] == "C/Am"
-    assert parse_busy(["bass=4", "lead=2"]) == {"bass": 4, "lead": 2}
+    assert parse_levels(["bass=4", "lead=2"]) == {"bass": 4, "lead": 2}
     for wrong in (["bass=9"], ["drums=2"], ["bass"]):
         with pytest.raises(SystemExit):
-            parse_busy(wrong)
+            parse_levels(wrong)

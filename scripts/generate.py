@@ -32,13 +32,13 @@ def parse_key(text: str) -> int:
     return (pitch + (3 if quality in ("minor", "min", "m") else 0)) % 12
 
 
-def parse_busy(items) -> dict:
+def parse_levels(items, option: str = "--busy", highest: int = BUSY_LEVELS) -> dict:
     """Turn ["bass=4", "lead=3"] into {"bass": 4, "lead": 3}."""
     levels = {}
     for item in items:
         part, _, level = item.partition("=")
-        if part not in PART_NAMES or not level.isdigit() or not 1 <= int(level) <= BUSY_LEVELS:
-            raise SystemExit(f"Can't read --busy {item}. Use a part and a level from 1 to {BUSY_LEVELS}, like bass=4.")
+        if part not in PART_NAMES or not level.isdigit() or not 1 <= int(level) <= highest:
+            raise SystemExit(f"Can't read {option} {item}. Use a part and a level from 1 to {highest}, like bass={highest}.")
         levels[part] = int(level)
     return levels
 
@@ -76,8 +76,8 @@ def generate(args):
         print(f"Read {args.midi}: {', '.join(name for name, _ in theirs)} in {KEYS[loop.key]}")
     parts = parts or ["bass", "chords", "lead", "counter"]
 
-    plan = Plan(parts, language.control_tokens(args.producer, args.style, bpm, key), keep, parse_busy(args.busy), openings,
-                args.prompt_bars)
+    plan = Plan(parts, language.control_tokens(args.producer, args.style, bpm, key), keep, parse_levels(args.busy),
+                parse_levels(args.vary, "--vary", 3), openings, args.prompt_bars)
     if key is None:
         key = int(torch.randint(12, (1,)))
     scribes = write_loops(model, language, [plan] * args.num_samples, args.temperature, args.top_p, not args.chromatic)
@@ -112,6 +112,9 @@ if __name__ == "__main__":
                                                                        "(default: bass chords lead counter)")
     music.add_argument("--busy", nargs="*", default=[], metavar="PART=LEVEL",
                        help="How busy a part is, from 1 (held notes) to 4 (constant movement), like bass=4 lead=3")
+    music.add_argument("--vary", nargs="*", default=[], metavar="PART=LEVEL",
+                       help="Repeat a part less, like bass=2. About half of basslines still play their first 4 bars twice at 1, "
+                            "3 in 10 at 2 and 1 in 10 at 3")
     music.add_argument("--key", help="Like Cm, F#m or Eb")
     music.add_argument("--bpm", type=float)
     music.add_argument("--style", nargs="*", default=[])
@@ -123,8 +126,8 @@ if __name__ == "__main__":
     start.add_argument("--prompt_bars", type=int, default=0, help="Instead, keep only this many bars and write the rest")
 
     choice = parser.add_argument_group("how adventurous")
-    choice.add_argument("--temperature", type=float, default=1.0, help="Lower is safer, higher is stranger")
-    choice.add_argument("--top_p", type=float, default=0.95)
+    choice.add_argument("--temperature", type=float, default=1.1, help="Lower is safer, higher is stranger")
+    choice.add_argument("--top_p", type=float, default=0.95, help="Lower rules out more of the unlikely notes. Rhythms aren't affected")
     choice.add_argument("--chromatic", action="store_true", help="Allow notes outside the key")
     choice.add_argument("--seed", type=int)
     choice.add_argument("--device", default="cpu", help="A Mac GPU (mps) is slower at this and uses far more memory")
