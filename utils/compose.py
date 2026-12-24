@@ -1,0 +1,101 @@
+"""Write new loops with a trained model."""
+from dataclasses import dataclass, field
+from typing import Dict, Iterator, List, Optional, Tuple
+
+import numpy as np
+import torch
+
+from utils.language import BUSY_LEVELS, PART, PITCH, STACK, Language, Scribe, Slot, to_c
+from utils.loops import PART_NAMES
+from utils.parts import Note
+
+MAX_TOKENS = 3000  # far longer than any loop. Only here so a broken model can't run forever
+
+
+@dataclass
+class Plan:
+    """What's already decided about a loop. The model fills in the rest."""
+    parts: Optional[List[str]] = None                                 # parts to write, in order. None: the model decides
+    controls: List[int] = field(default_factory=list)                 # from Language.control_tokens
+    keep: List[Tuple[str, List[int]]] = field(default_factory=list)   # finished parts, from Language.encode_part
+    busy: Dict[str, int] = field(default_factory=dict)                # part -> level, 1 to 4
+    openings: Dict[str, List[int]] = field(default_factory=dict)      # part -> encoded part to start from
+    opening_bars: int = 0                                             # how many bars of it to use
+
+
+def _script(scribe: Scribe, plan: Plan, lang: Language) -> Iterator[Optional[int]]:
+    """Yield each token that's already decided, and None wherever the model should choose."""
+    yield from [lang.bos] + plan.controls
+    for _, tokens in plan.keep:
+        yield from tokens
+    planned = iter(plan.parts) if plan.parts is not None else None
+    while True:
+        if planned is not None:
+            name = next(planned, None)
+            if name is None:
+                yield lang.eos
+                return
+            yield lang.part0 + PART_NAMES.index(name)
+        else:
+            yield None
+            if scribe.done:
+                return
+            name = PART_NAMES[scribe.part - 1]
+        opening = plan.openings.get(name, []) if plan.opening_bars else []
+        yield lang.busy0 + plan.busy[name] - 1 if name in plan.busy else opening[1] if opening else None
+        for token in opening[2:]:
+            if scribe.kind == PART or scribe.bar >= plan.opening_bars:
+                break
+            yield token
+        while scribe.kind != PART:
+            yield None
+
+
+@torch.no_grad()
+def write_loops(model, lang: Language, plans: List[Plan], temperature: float = 1.0, top_p: float = 0.95,
+                stay_in_key: bool = True) -> List[Scribe]:
+    """Write one loop per plan. Scribe.notes(key) turns each into notes."""
+    model.eval()
+    device = next(model.parameters()).device
+    scribes = [Scribe(lang) for _ in plans]
+    scripts = [_script(s, p, lang) for s, p in zip(scribes, plans)]
+    tokens = torch.zeros((len(plans), MAX_TOKENS), dtype=torch.long, device=device)
+    slots = torch.zeros((len(plans), MAX_TOKENS, len(Slot._fields)), dtype=torch.long, device=device)
+    caches, finished = None, [False] * len(plans)
+
+    for t in range(MAX_TOKENS):
+        chosen = [lang.pad if done else next(script, lang.pad) for script, done in zip(scripts, finished)]
+        if None in chosen:
+            logits, caches = model(tokens[:, :t], slots[:, :t], caches)
+            legal = np.stack([s.legal() if c is None else np.arange(len(lang)) == c for s, c in zip(scribes, chosen)])
+            if stay_in_key:
+                for row, scribe, c in zip(legal, scribes, chosen):
+                    if c is None and scribe.kind in (PITCH, STACK):
+                        row[lang.pitch0:lang.control0] &= lang.pitches_in_key[lang.pitch0:lang.control0]
+            picked = _sample(logits[:, -1].float(), torch.from_numpy(legal).to(device), temperature, top_p).tolist()
+            chosen = [p if c is None else c for p, c in zip(picked, chosen)]
+        elif caches is not None:
+            _, caches = model(tokens[:, :t], slots[:, :t], caches)
+
+        rows = []
+        for i, (scribe, token) in enumerate(zip(scribes, chosen)):
+            if finished[i]:
+                rows.append((0,) * len(Slot._fields))
+                continue
+            scribe.put(token)
+            finished[i] = scribe.done
+            rows.append(scribe.slot())
+        if all(finished):
+            break
+        tokens[:, t] = torch.tensor(chosen, device=device)
+        slots[:, t] = torch.tensor(rows, device=device)
+    return scribes
+
+
+def _sample(logits, legal, temperature: float, top_p: float):
+    logits = (logits / temperature).masked_fill(~legal, float("-inf"))
+    ordered, order = logits.sort(dim=-1, descending=True)
+    probs = ordered.softmax(dim=-1)
+    drop = probs.cumsum(dim=-1) - probs > top_p  # always keeps the likeliest token
+    logits = logits.masked_fill(drop.scatter(1, order, drop), float("-inf"))
+    return torch.multinomial(logits.softmax(dim=-1), num_samples=1).squeeze(1)

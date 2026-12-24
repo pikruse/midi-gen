@@ -1,33 +1,42 @@
-"""Tokenize a large MIDI collection once, so pretraining doesn't have to reload it every run."""
+"""Turn folders of MIDI files and FL Studio projects into training data, with every part labelled."""
 import argparse
-import os
+import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(PROJECT_ROOT))
 
-from utils.dataset import DEFAULT_EXCLUDE, load_songs, save_cache
+from utils.loops import collect, save_loops, to_score
+
+# gen1.mid, gen_2.mid, ... are this model's own output. Training on it feeds its mistakes back in.
+DEFAULT_EXCLUDE = r"^gen[ _-]?\d+\b"
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    parser.add_argument("--data_path", nargs="+", required=True)
-    parser.add_argument("--out", required=True, help="Where to write the .npz file")
-    parser.add_argument("--tracks", choices=["merge", "split"], default="split")
-    parser.add_argument("--exclude", default=DEFAULT_EXCLUDE)
-    parser.add_argument("--only_listed", nargs="*", default=[],
-                        help="Text files with one path per line. Keeps only MIDIs whose name appears in all of them")
-    parser.add_argument("--workers", type=int, default=os.cpu_count())
+    parser.add_argument("--data_path", nargs="+", required=True, help="Folders or files: .mid, .flp, or .zip with an .flp inside")
+    parser.add_argument("--out", default=str(PROJECT_ROOT / "data" / "loops.jsonl.gz"))
+    parser.add_argument("--export_midi", help="Also write every loop here as a MIDI with one named track per part")
+    parser.add_argument("--exclude", default=DEFAULT_EXCLUDE, help="Skip MIDIs whose name matches this regex")
+    parser.add_argument("--val_percent", type=float, default=10, help="Percent of songs to hold out of training")
     args = parser.parse_args()
 
-    stems = None
-    for listing in args.only_listed:
-        listed = {Path(line.strip()).stem for line in Path(listing).expanduser().read_text().splitlines() if line.strip()}
-        stems = listed if stems is None else stems & listed
+    loops = collect(args.data_path, args.exclude, args.val_percent)
+    if not loops:
+        raise SystemExit("No usable loops found.")
+    save_loops(loops, args.out)
+    songs = {l.song: l.held_out for l in loops}
+    parts = Counter(name for l in loops for name, _ in l.named_parts())
+    print(f"\n{len(loops)} loops from {len(songs)} songs ({sum(songs.values())} songs held out)")
+    print("Parts: " + ", ".join(f"{n} {name}" for name, n in parts.most_common()))
+    print(f"Saved to {args.out}")
 
-    songs = load_songs(args.data_path, tracks=args.tracks, exclude=args.exclude, only_stems=stems, workers=args.workers)
-    if not songs:
-        raise SystemExit("No usable songs found.")
-    out = Path(args.out).expanduser().with_suffix(".npz")
-    save_cache(songs, str(out))
-    print(f"Saved {len(songs)} songs, {sum(len(s.ids) for s in songs):,} tokens -> {out}")
+    if args.export_midi:
+        folder, used = Path(args.export_midi).expanduser(), Counter()
+        folder.mkdir(parents=True, exist_ok=True)
+        for loop in loops:
+            name = re.sub(r"[^\w\s.@()\[\]-]", "", loop.name).strip() or "untitled"
+            used[name] += 1
+            to_score(loop.named_parts(), loop.bpm).dump_midi(folder / f"{name}{f' {used[name]}' if used[name] > 1 else ''}.mid")
+        print(f"Wrote {len(loops)} MIDIs to {folder}")

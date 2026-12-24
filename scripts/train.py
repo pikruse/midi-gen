@@ -1,8 +1,13 @@
+import os
+
+os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")  # anything the Mac GPU can't do runs on the CPU instead
+
 import argparse
 import math
 import random
 import sys
 import time
+from collections import defaultdict
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -14,11 +19,15 @@ from torch.utils.data import DataLoader
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.append(str(PROJECT_ROOT))
 
-from model.model import MidiTransformer, ModelConfig
-from utils.checkpoint import load_model, load_pretrained, read_checkpoint, save_checkpoint
-from utils.dataset import (DEFAULT_EXCLUDE, BucketBatchSampler, MidiDataset, collate_fn, common_values, load_songs,
-                           split_songs)
-from utils.tokenizer import MidiTokenizer
+from model.model import ModelConfig
+from utils.checkpoint import build_model, load_model, read_checkpoint, save_checkpoint
+from utils.compose import Plan, write_loops
+from utils.dataset import LoopDataset, SongSampler, collate
+from utils.feel import distance, measure, summarize
+from utils.language import KINDS, PITCH, STACK, Language
+from utils.loops import load_loops
+
+SAMPLE_PARTS = ["bass", "chords", "lead", "counter"]
 
 
 def pick_device(name: str = "auto") -> torch.device:
@@ -28,26 +37,64 @@ def pick_device(name: str = "auto") -> torch.device:
 
 
 @torch.no_grad()
-def evaluate(model, loader, device, is_pitch) -> dict:
-    """Loss per token on held-out songs, overall and for pitches alone."""
+def evaluate(model, loader, device, language) -> dict:
+    """Loss on held-out songs, overall and for each kind of decision."""
     model.eval()
-    total = count = pitch_total = pitch_count = 0
-    for inputs, targets in loader:
-        inputs, targets = inputs.to(device), targets.to(device)
-        losses = F.cross_entropy(model(inputs).float().transpose(1, 2), targets, ignore_index=0, reduction="none")
-        pitch = is_pitch[targets]
-        total, count = total + losses.sum().item(), count + (targets != 0).sum().item()
-        pitch_total, pitch_count = pitch_total + losses[pitch].sum().item(), pitch_count + pitch.sum().item()
+    out_of_key = torch.tensor(~language.pitches_in_key, device=device)
+    out_of_key[:language.pitch0] = out_of_key[language.control0:] = False
+    total, count = np.zeros(len(KINDS)), np.zeros(len(KINDS))
+    wrong = asked = 0.0
+    for tokens, slots, targets in loader:
+        tokens, slots, targets = tokens.to(device), slots.to(device), targets.to(device)
+        logits = model(tokens, slots)[0].float()
+        losses = F.cross_entropy(logits.transpose(1, 2), targets, ignore_index=0, reduction="none")
+        for kind in range(len(KINDS)):
+            here = (slots[..., 0] == kind) & (targets != 0)
+            total[kind] += losses[here].sum().item()
+            count[kind] += here.sum().item()
+        choosing = (slots[..., 0] == PITCH) & (targets != 0)
+        wrong += (logits.softmax(-1) * out_of_key).sum(-1)[choosing].sum().item()
+        asked += choosing.sum().item()
     model.train()
-    return {"val/loss": total / count, "val/pitch_loss": pitch_total / pitch_count}
+    results = {"held-out/loss": total.sum() / count.sum(), "held-out/out-of-key chance": wrong / max(1, asked)}
+    return results | {f"held-out/{name}": total[k] / count[k] for k, name in enumerate(KINDS) if count[k]}
 
 
-def make_optimizer(model: MidiTransformer, lr: float) -> torch.optim.AdamW:
-    """Weight decay on the weight matrices only, not on embeddings, norms or biases."""
-    decay = [p for n, p in model.named_parameters() if p.dim() > 1 and "embedding" not in n]
-    rest = [p for n, p in model.named_parameters() if p.dim() <= 1 or "embedding" in n]
+def make_optimizer(model, lr: float) -> torch.optim.AdamW:
+    """Weight decay on the weight matrices only, not on embeddings, norms, biases or attention biases."""
+    embeddings = {id(m.weight) for m in model.modules() if isinstance(m, torch.nn.Embedding)}
+    decay = [p for p in model.parameters() if p.dim() == 2 and id(p) not in embeddings]
+    chosen = {id(p) for p in decay}
+    rest = [p for p in model.parameters() if id(p) not in chosen]
     return torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": rest, "weight_decay": 0.0}],
                              lr=lr, betas=(0.9, 0.95))
+
+
+def fullest_per_song(loops):
+    """One loop per held-out song, so a song with many versions counts once."""
+    songs = defaultdict(list)
+    for loop in loops:
+        songs[loop.song].append(loop)
+    return [max(versions, key=lambda l: len(l.notes())) for versions in songs.values()]
+
+
+def log_samples(wandb, model, language, real, n: int = 24, show: int = 4) -> dict:
+    """Write loops, measure how they feel next to the real songs, and draw a few."""
+    from utils.preview import draw
+    rng = random.Random(0)  # the same keys and tempos every time, so checks can be compared
+    asks = [(rng.randrange(12), rng.choice([130, 140, 150, 160, 170])) for _ in range(n)]
+    plans = [Plan(parts=SAMPLE_PARTS, controls=language.control_tokens(["prod_pk"], [], bpm, key)) for key, bpm in asks]
+    loops = [s.notes(key) for s, (key, _) in zip(write_loops(model, language, plans), asks)]
+    made = summarize([measure(parts, key) for parts, (key, _) in zip(loops, asks)])
+    results = {"feel/distance from your songs": distance(made, real)}
+    results |= {f"feel/{name}": mean for name, (mean, _) in made.items()}
+    if wandb:
+        rows = [[name, round(real[name][0], 3), round(made[name][0], 3)] for name in real if name in made]
+        results["feel/table"] = wandb.Table(columns=["measure", "your songs", "model"], data=rows)
+        results["samples/piano rolls"] = [wandb.Image(draw(parts, f"loop {i + 1}, {bpm} BPM"))
+                                          for i, (parts, (_, bpm)) in enumerate(zip(loops, asks))][:show]
+    model.train()
+    return results
 
 
 def train(args):
@@ -57,157 +104,147 @@ def train(args):
     torch.manual_seed(args.seed)
     print(f"Using device: {device}")
 
-    # Data
-    songs = load_songs(args.data_path, tracks=args.tracks, exclude=args.exclude)
-    train_songs, val_songs = split_songs(songs, args.val_percent)
-    if not train_songs or not val_songs:
-        raise SystemExit(f"Need songs on both sides of the split, got {len(train_songs)} train and {len(val_songs)} held out.")
-    print(f"Training on {len(train_songs)} songs, holding out {len(val_songs)}")
+    if not Path(args.data).expanduser().exists():
+        raise SystemExit(f"{args.data} doesn't exist yet. Make it with scripts/prepare.py (see the README).")
+    loops = load_loops(args.data)
+    train_loops, held_out = [l for l in loops if not l.held_out], fullest_per_song([l for l in loops if l.held_out])
+    if not train_loops or not held_out:
+        raise SystemExit("There need to be songs on both sides of the split. Add more songs, or raise --val_percent in prepare.py.")
+    n_songs = len({l.song for l in train_loops})
+    print(f"Training on {len(train_loops)} loops from {n_songs} songs, holding out {len(held_out)} songs")
 
     # Model
     resumed = read_checkpoint(args.resume) if args.resume else None
-    if resumed:
-        resumed["model_config"]["dropout"] = args.dropout
-        model, tokenizer = load_model(resumed)
+    starting = resumed or (read_checkpoint(args.init_from) if args.init_from else None)
+    if starting:
+        starting["model_config"]["dropout"] = args.dropout
+        model, language = load_model(starting)
     else:
-        tokenizer = MidiTokenizer(common_values(train_songs, "styles", args.min_songs_per_tag),
-                                  common_values(train_songs, "producers", args.min_songs_per_tag))
-        if args.init_from:
-            model = load_pretrained(read_checkpoint(args.init_from), tokenizer, args.dropout, args.max_seq_len)
-            print(f"Starting from pretrained {args.init_from}")
-        else:
-            model = MidiTransformer(ModelConfig(
-                vocab_size=len(tokenizer), d_model=args.d_model, n_heads=args.n_heads, n_layers=args.n_layers,
-                d_ff=4 * args.d_model, max_seq_len=args.max_seq_len, dropout=args.dropout, bar_id=tokenizer.bar_id,
-                first_position_id=tokenizer.first_position_id, n_positions=tokenizer.n_positions))
+        language = Language.from_loops(train_loops, args.min_songs_per_tag)
+        model = build_model(ModelConfig(vocab_size=len(language), d_model=args.d_model, n_heads=args.n_heads,
+                                        n_layers=args.n_layers, dropout=args.dropout), language)
     model.to(device).train()
     n_params = sum(p.numel() for p in model.parameters())
-    print(f"Model parameters: {n_params:,} | vocab: {len(tokenizer)}")
-    print(f"Styles: {', '.join(tokenizer.styles) or 'none'} | producers: {', '.join(tokenizer.producers) or 'none'}")
+    print(f"Model parameters: {n_params:,} | vocabulary: {len(language)}")
+    print(f"Styles: {', '.join(language.styles) or 'none'} | producers: {', '.join(language.producers) or 'none'}")
 
-    seq_len = model.config.max_seq_len
-    train_data = MidiDataset(train_songs, tokenizer, seq_len, transpose=args.transpose)
-    val_data = MidiDataset(val_songs, tokenizer, seq_len, train=False)
-    train_loader = DataLoader(train_data, batch_sampler=BucketBatchSampler(train_data.lengths, args.batch_size),
-                              collate_fn=collate_fn)
-    val_loader = DataLoader(val_data, batch_size=args.batch_size, collate_fn=collate_fn)
-    is_pitch = torch.tensor(tokenizer.is_pitch, device=device)
+    train_data = LoopDataset(train_loops, language)
+    train_loader = DataLoader(train_data, batch_sampler=SongSampler(train_data, args.batch_size), collate_fn=collate)
+    val_data = LoopDataset(sorted(held_out, key=lambda l: len(l.notes())), language, train=False)
+    val_loader = DataLoader(val_data, batch_size=args.batch_size, collate_fn=collate)
+    real = summarize([measure(l.named_parts(), l.key) for l in loops])
 
     # Schedule: short warmup, then cosine decay to 5% of the peak rate
-    total_steps = args.max_steps or args.epochs * len(train_loader)
-    eval_every = args.eval_every or len(train_loader)
-    warmup = min(200, max(1, total_steps // 10))
+    total_steps = args.epochs * len(train_loader)
+    warmup = min(100, max(1, total_steps // 10))
     optimizer = make_optimizer(model, args.lr)
 
     def lr_at(step: int) -> float:
         if step < warmup:
             return args.lr * (step + 1) / warmup
-        progress = min(1.0, (step - warmup) / max(1, total_steps - warmup))
-        return args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * progress)))
+        return args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * min(1.0, (step - warmup) / max(1, total_steps - warmup)))))
 
-    step, evals, best_loss, stale = 0, 0, float("inf"), 0
+    step, first_epoch, best, stale = 0, 1, float("inf"), 0
     if resumed:
         optimizer.load_state_dict(resumed["optimizer"])
-        step, evals, best_loss, stale = (resumed[k] for k in ("step", "evals", "best_loss", "stale"))
+        step, first_epoch, best, stale = resumed["step"], resumed["epoch"] + 1, resumed["best"], resumed["stale"]
         random.seed(args.seed + step)
         torch.manual_seed(args.seed + step)
-        print(f"Resuming at step {step}")
+        print(f"Resuming after epoch {resumed['epoch']}")
 
     wandb = None
     if not args.no_wandb:
         import wandb
-        wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.wandb_run_name,
-                   config={**vars(args), **model.config.to_dict(), "n_params": n_params,
-                           "n_train_songs": len(train_songs), "n_val_songs": len(val_songs)})
+        run = wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.run_name,
+                         id=resumed.get("wandb_id") if resumed else None, resume="allow" if resumed else None,
+                         config={**vars(args), **model.config.to_dict(), "n_params": n_params, "train_loops": len(train_loops),
+                                 "train_songs": n_songs, "held_out_songs": len(held_out)})
+        wandb.define_metric("epoch")
+        for group in ("held-out/*", "feel/*", "samples/*"):
+            wandb.define_metric(group, step_metric="epoch")
+        print(f"Watch it at {run.url}" if run.url else "Logging offline. Upload later with: wandb sync <run folder>")
 
     autocast = nullcontext()
     if device.type == "cuda" or (device.type == "cpu" and args.cpu_bf16):
         autocast = torch.autocast(device.type, dtype=torch.bfloat16)
 
     out_dir = Path(args.out_dir)
-    print(f"\nTraining for {total_steps} steps, checking held-out songs every {eval_every}\n")
-    running, seen, started, done = 0.0, 0, time.time(), step >= total_steps
-    while not done:
-        for inputs, targets in train_loader:
+    started = time.time()
+    print(f"\n{args.epochs} epochs of {len(train_loader)} steps\n")
+    for epoch in range(first_epoch, args.epochs + 1):
+        running, seen = 0.0, 0
+        for tokens, slots, targets in train_loader:
             for group in optimizer.param_groups:
                 group["lr"] = lr_at(step)
-            inputs, targets = inputs.to(device), targets.to(device)
+            tokens, slots, targets = tokens.to(device), slots.to(device), targets.to(device)
             with autocast:
-                logits = model(inputs)
+                logits = model(tokens, slots)[0]
             loss = F.cross_entropy(logits.float().flatten(0, 1), targets.flatten(), ignore_index=0)
-
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
             step += 1
             running, seen = running + loss.item(), seen + 1
-            done = step >= total_steps
+            if wandb and step % 10 == 0:
+                wandb.log({"train/loss": loss.item(), "train/learning rate": lr_at(step - 1), "epoch": step / len(train_loader)})
 
-            if step % eval_every and not done:
-                continue
+        results = evaluate(model, val_loader, device, language)
+        improved = results["held-out/loss"] < best
+        best, stale = (results["held-out/loss"], 0) if improved else (best, stale + 1)
+        last = epoch == args.epochs or (args.patience and stale >= args.patience)
+        line = (f"epoch {epoch:3d} | train {running / seen:.3f} | held-out {results['held-out/loss']:.3f} "
+                f"(rhythm {results['held-out/rhythm']:.3f}, pitch {results['held-out/pitch']:.3f}) | "
+                f"{(time.time() - started) / 60:.1f} min{'  <- best' if improved else ''}")
 
-            evals += 1
-            metrics = {"train/loss": running / seen, **evaluate(model, val_loader, device, is_pitch),
-                       "train/learning_rate": lr_at(step - 1), "epoch": step / len(train_loader)}
-            running, seen = 0.0, 0
-            improved = metrics["val/loss"] < best_loss
-            best_loss, stale = (metrics["val/loss"], 0) if improved else (best_loss, stale + 1)
-            print(f"epoch {metrics['epoch']:6.1f} | step {step:6d} | train {metrics['train/loss']:.3f} | "
-                  f"held-out {metrics['val/loss']:.3f} (pitch {metrics['val/pitch_loss']:.3f}) | "
-                  f"{(time.time() - started) / 60:.1f} min{'  <- best' if improved else ''}", flush=True)
-            if wandb:
-                wandb.log({**metrics, "val/best_loss": best_loss}, step=step)
+        state = dict(optimizer=optimizer.state_dict(), step=step, epoch=epoch, best=best, stale=stale, args=vars(args),
+                     results={k: float(v) for k, v in results.items()}, wandb_id=run.id if wandb else None)
+        save_checkpoint(out_dir / "model_last.pt", model, language, **state)
+        if improved:
+            save_checkpoint(out_dir / "model_best.pt", model, language, epoch=epoch, results=state["results"])
+        if args.snapshot_every and epoch % args.snapshot_every == 0:
+            save_checkpoint(out_dir / f"model_epoch{epoch}.pt", model, language, epoch=epoch, results=state["results"])
 
-            state = dict(optimizer=optimizer.state_dict(), step=step, evals=evals, best_loss=best_loss, stale=stale,
-                         metrics=metrics, args=vars(args))
-            save_checkpoint(out_dir / "model_last.pt", model, tokenizer, **state)
-            if improved:
-                save_checkpoint(out_dir / "model_best.pt", model, tokenizer, metrics=metrics)
-            if args.snapshot_every and evals % args.snapshot_every == 0:
-                save_checkpoint(out_dir / f"model_step{step}.pt", model, tokenizer, metrics=metrics)
-            if args.patience and stale >= args.patience:
-                print(f"\nStopping: no better on held-out songs for {args.patience} checks")
-                done = True
-            if done:
-                break
+        if args.sample_every and (epoch % args.sample_every == 0 or last):
+            results |= log_samples(wandb, model, language, real)
+            line += f" | {results['feel/distance from your songs']:.2f} from your songs"
+        print(line, flush=True)
+        if wandb:
+            wandb.log({**results, "train/epoch loss": running / seen, "held-out/best": best, "epoch": epoch})
+        if last:
+            break
 
-    print(f"\nDone. Best held-out loss {best_loss:.3f}. Checkpoints are in {out_dir}")
+    if stale and args.patience and stale >= args.patience:
+        print(f"\nStopped early: no better on held-out songs for {args.patience} epochs")
+    print(f"\nDone. Best held-out loss {best:.3f}. Checkpoints are in {out_dir}")
     if wandb:
+        artifact = wandb.Artifact("loop-model", type="model", metadata={"held-out loss": best})
+        artifact.add_file(str(out_dir / "model_best.pt"))
+        wandb.log_artifact(artifact)
         wandb.finish()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Train the MIDI transformer",
-                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    data = parser.add_argument_group("data")
-    data.add_argument("--data_path", nargs="+", default=[str(PROJECT_ROOT / "data" / "input")],
-                      help="Folders (searched recursively), MIDI files, or .npz files from prepare.py")
-    data.add_argument("--tracks", choices=["merge", "split"], default="merge",
-                      help="merge: a file's melodic tracks become one song. split: each track is its own song")
-    data.add_argument("--exclude", default=DEFAULT_EXCLUDE, help="Skip filenames matching this regex")
-    data.add_argument("--val_percent", type=float, default=10, help="Percent of songs to hold out")
-    data.add_argument("--transpose", type=int, default=6, help="Shift each song by up to this many semitones (0 = off)")
-    data.add_argument("--min_songs_per_tag", type=int, default=5, help="Ignore styles and producers rarer than this")
+    parser = argparse.ArgumentParser(description="Train the loop model", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--data", default=str(PROJECT_ROOT / "data" / "loops.jsonl.gz"), help="Made by prepare.py")
+    parser.add_argument("--min_songs_per_tag", type=int, default=5, help="Ignore styles and producers rarer than this")
 
     model = parser.add_argument_group("model")
     model.add_argument("--d_model", type=int, default=256)
     model.add_argument("--n_heads", type=int, default=4)
     model.add_argument("--n_layers", type=int, default=4)
-    model.add_argument("--max_seq_len", type=int, default=1024)
-    model.add_argument("--dropout", type=float, default=0.1)
+    model.add_argument("--dropout", type=float, default=0.2)
 
     run = parser.add_argument_group("training")
-    run.add_argument("--init_from", help="Fine-tune this pretrained checkpoint (keeps its --d_model, --n_heads and --n_layers)")
+    run.add_argument("--init_from", help="Start from another checkpoint's weights, with its size and vocabulary")
     run.add_argument("--resume", help="Continue a run from its model_last.pt")
-    run.add_argument("--epochs", type=int, default=100)
-    run.add_argument("--max_steps", type=int, help="Train for this many steps instead of --epochs")
-    run.add_argument("--batch_size", type=int, default=8)
-    run.add_argument("--lr", type=float, default=5e-4)
-    run.add_argument("--eval_every", type=int, help="Steps between held-out checks (default: once per epoch)")
-    run.add_argument("--patience", type=int, default=15, help="Stop after this many checks without improvement (0 = never)")
-    run.add_argument("--snapshot_every", type=int, default=10, help="Keep an extra checkpoint every N checks (0 = off)")
-    run.add_argument("--out_dir", default=str(PROJECT_ROOT / "checkpoints"))
+    run.add_argument("--epochs", type=int, default=60)
+    run.add_argument("--batch_size", type=int, default=16)
+    run.add_argument("--lr", type=float, default=1e-3)
+    run.add_argument("--patience", type=int, default=15, help="Stop after this many epochs without improvement (0 = never)")
+    run.add_argument("--snapshot_every", type=int, default=10, help="Keep an extra checkpoint every N epochs (0 = off)")
+    run.add_argument("--sample_every", type=int, default=5, help="Write and measure loops every N epochs (0 = off)")
+    run.add_argument("--out_dir", default=str(PROJECT_ROOT / "checkpoints" / "part-aware"))
     run.add_argument("--device", default="auto")
     run.add_argument("--cpu_bf16", action="store_true", help="Use bfloat16 on CPUs that support it")
     run.add_argument("--seed", type=int, default=0)
@@ -216,5 +253,5 @@ if __name__ == "__main__":
     log.add_argument("--no_wandb", action="store_true")
     log.add_argument("--wandb_project", default="midi-gen")
     log.add_argument("--wandb_entity", default="pikruse-personal")
-    log.add_argument("--wandb_run_name")
+    log.add_argument("--run_name")
     train(parser.parse_args())
