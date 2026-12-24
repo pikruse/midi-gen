@@ -1,6 +1,6 @@
 # midi-gen
 
-A small GPT-style transformer that writes MIDI loops. You can ask for a key, BPM, style or producer, or have it continue a loop you started.
+A transformer that writes MIDI loops the way I do: a bass, chords on top, a top line, then extra lines and accents. It learns from my MIDIs and FL Studio projects.
 
 ## Setup
 
@@ -9,76 +9,60 @@ pip install -r requirements.txt
 python -m pytest tests
 ```
 
-Keep the pinned `miditok`, `symusic` and `tokenizers` versions. They define the model's vocabulary, so a checkpoint made with one version may not load with another.
+## 1. Prepare the data
 
-## Train
-
-Pass any number of folders. Subfolders are searched and duplicates are removed, so overlapping folders are fine.
+Point it at any folders with MIDIs, `.flp` projects or zipped projects in them. It works out which notes are the bass, chords, lead, counter lines and accents.
 
 ```bash
-python scripts/train.py --data_path data/input \
+python scripts/prepare.py --export_midi data/parts --data_path data/input \
   "$HOME/Library/CloudStorage/Dropbox/@prod_pk all beats, loops" \
-  "$HOME/Library/CloudStorage/Dropbox/artist packs"
+  "$HOME/Library/CloudStorage/Dropbox/artist packs" \
+  "$HOME/Documents/Image-Line/FL Studio/Projects"
 ```
 
-About 10% of songs are held out and never trained on. Each check prints the loss on them, and that number is the one to watch: if it rises while `train` falls, the model is memorizing.
+This writes `data/loops.jsonl.gz`. `--export_midi` also saves every loop as a MIDI with one track per part, so you can check how it was split. Run it again whenever you have new music.
 
-| File in `checkpoints/` | What it is |
+- Versions of the same song are grouped, and about 10% of songs are held out and never trained on.
+- `[digicore] addict 176 @prod_pk.mid` gives a style, a BPM and a producer. A style needs at least 5 songs to count. Add new producers to `PRODUCERS` in `utils/metadata.py`.
+- `gen_0.mid`, `gen_1.mid` and so on are skipped, because that's what `generate.py` calls its output.
+
+## 2. Train
+
+```bash
+python scripts/train.py --run_name my-run
+```
+
+Runs log to [pikruse-personal/midi-gen](https://wandb.ai/pikruse-personal/midi-gen) on W&B. Use `--no_wandb` to turn that off.
+
+| Chart | What it tells you |
 |---|---|
-| `model_best.pt` | Lowest held-out loss. Start here |
-| `model_step*.pt` | Saved every 10 checks. Worth a listen, since later ones can sound better than their loss suggests |
-| `model_last.pt` | Continue with `--resume checkpoints/model_last.pt` and the same options |
+| `held-out/loss` | The one to watch. If it rises while `train/loss` falls, the model is memorizing |
+| `held-out/rhythm`, `pitch`, `length`, `bar` | Which kind of decision it finds hard. `bar` is copy, rest or write something new |
+| `feel/distance from your songs` | How far its loops are from mine on things like bass movement, syncopation and leaps. 0 is a match |
+| `samples/piano rolls` | What it's writing, colored by part |
 
-## Generate
+Checkpoints go to `checkpoints/part-aware`. `model_best.pt` has the lowest held-out loss. Continue a stopped run with `--resume checkpoints/part-aware/model_last.pt`.
+
+## 3. Generate
 
 ```bash
+# eight loops, each part on its own track
 python scripts/generate.py -n 8 --key D#m --bpm 176 --style digicore --producer prod_pk
-python scripts/generate.py -n 8 --prompt my_loop.mid --prompt_bars 2   # keep 2 bars, write the rest
+
+# a bass that moves
+python scripts/generate.py -n 8 --key Fm --busy bass=4 lead=3
+
+# write a bass and a second line around something I already have
+python scripts/generate.py -n 4 --midi my_idea.mid --parts bass counter
+
+# keep my first 2 bars and write the rest
+python scripts/generate.py -n 4 --midi my_idea.mid --prompt_bars 2
 ```
 
-`--bars` sets the exact length (default 8). At the default `--temperature 1.0`, loops repeat bars about as often as the training songs do. Lower values repeat more and take fewer risks.
+`--busy` goes from 1 (held notes) to 4 (constant movement), measured against my own songs. Notes stay in key unless you pass `--chromatic`.
 
-## Filenames are labels
+## How it works
 
-`[digicore] addict 176 @prod_pk.mid` gives the model a style, a BPM and a producer.
+**The language** (`utils/language.py`). A loop is written one part at a time. Each bar is a copy of an earlier bar, a rest, or something new: first its rhythm, then the pitch and length of each hit. Half the bars in my songs are exact copies, so copying is a single decision. Everything is written in C major / A minor and moved to the real key afterwards.
 
-- Styles go in `[brackets]` or `(parentheses)`, separated by commas. A style needs at least 5 songs to count.
-- Add new producers to `PRODUCERS` in `utils/metadata.py`.
-- Key is worked out from the notes, not the name.
-- `gen1.mid`, `gen2.mid` and so on are skipped, because that's what `generate.py` calls its output. Keep that prefix on anything you export, or change the rule with `--exclude`.
-
-## Results
-
-Pitch loss on held-out songs (lower is better, and picking keys at random scores about 4.5). Scores cover each song's first 512 tokens, about 8 bars. The new runs used 537 training songs.
-
-| Model | 45 held-out songs | The 15 the original model never saw |
-|---|---|---|
-| Original (Nov 2025) | n/a | 5.37 |
-| New data loading and splits, no transposition, 20 epochs | 3.22 | 3.16 |
-| + transposition, 30 epochs | 3.09 | 2.97 |
-| + musical time, full-length songs, 40 epochs | **1.73** | **1.42** |
-| Same, pretrained on 327 pop songs first | 1.87 | 1.57 |
-
-## Pretraining (optional)
-
-Pretraining on 327 POP909 songs gave a faster start but a slightly worse result, so train on your own songs first.
-A much larger set might still help. That part is untested.
-
-[PDMX](https://zenodo.org/records/15571083) has over 220,000 public-domain scores and its authors describe it as usable commercially.
-Download `mid.tar.gz` (214 MB) and `subset_paths.tar.gz` (29 MB) and unpack both into `data/pdmx`.
-
-```bash
-# 1. Tokenize it once
-python scripts/prepare.py --data_path data/pdmx --out data/pdmx.npz \
-  --only_listed data/pdmx/subset_paths/no_license_conflict.txt data/pdmx/subset_paths/deduplicated.txt
-
-# 2. Pretrain a bigger model (use a GPU)
-python scripts/train.py --data_path data/pdmx.npz --out_dir checkpoints/pretrain \
-  --d_model 512 --n_heads 8 --n_layers 8 --batch_size 32 --lr 3e-4 --max_steps 100000 --eval_every 2000
-
-# 3. Fine-tune on your own songs
-python scripts/train.py --init_from checkpoints/pretrain/model_best.pt --lr 1e-4 --out_dir checkpoints/tuned \
-  --data_path data/input "$HOME/Library/CloudStorage/Dropbox/@prod_pk all beats, loops"
-```
-
-Check the license of any other set before using it. Several popular ones don't allow commercial use.
+**The model** (`model/model.py`). A small transformer. For every token it writes, it's told which part it's on, where it is in the bar, what harmony is sounding, what the other parts are doing at that moment, and what this part did 1, 2 and 4 bars ago. Each attention head also learns how much each part should listen to each other part.
