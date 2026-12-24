@@ -1,5 +1,6 @@
 import argparse
 import sys
+from itertools import count, islice
 from pathlib import Path
 
 import symusic
@@ -58,13 +59,17 @@ def generate_midi(args):
         max_len=args.max_len, temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
     ).tolist()
 
-    output = Path(args.output)
+    output = Path(args.output or PROJECT_ROOT / "data" / "output" / "gen.mid").expanduser()
     output.parent.mkdir(parents=True, exist_ok=True)
-    for i, ids in enumerate(tokens):
+    if args.output and args.num_samples == 1:
+        paths = [output]
+    else:  # number the files, skipping numbers already used
+        numbered = (output.with_name(f"{output.stem}_{i}{output.suffix}") for i in count())
+        paths = islice((p for p in numbered if not p.exists()), args.num_samples)
+    for path, ids in zip(list(paths), tokens):
         score = tokenizer.decode(ids, bpm=bpm)
         if args.bars:
             score = trim(score, args.bars)
-        path = output if args.num_samples == 1 else output.with_name(f"{output.stem}_{i}{output.suffix}")
         score.dump_midi(path)
         n_bars = ids.count(tokenizer.bar_id)
         cut = "" if ids[-1] == tokenizer.eos_id else f" (hit the {len(ids)}-token limit before finishing)"
@@ -76,7 +81,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Generate MIDI with a trained model",
                                      formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument("--checkpoint", default=str(PROJECT_ROOT / "checkpoints" / "model_best.pt"))
-    parser.add_argument("--output", default=str(PROJECT_ROOT / "data" / "output" / "sample.mid"))
+    parser.add_argument("--output", help="Defaults to data/output/gen_0.mid, gen_1.mid and so on")
     parser.add_argument("--num_samples", "-n", type=int, default=1)
     parser.add_argument("--bars", type=int, default=8, help="Exact length in bars (0 = let the model decide)")
     parser.add_argument("--key", help="Like Cm, F#m or Eb")
@@ -85,7 +90,7 @@ if __name__ == "__main__":
     parser.add_argument("--producer", nargs="*", default=[])
     parser.add_argument("--prompt", help="MIDI file to continue")
     parser.add_argument("--prompt_bars", type=int, default=2, help="How many bars of the prompt to keep")
-    parser.add_argument("--temperature", type=float, default=0.8, help="Lower is safer, higher is more random")
+    parser.add_argument("--temperature", type=float, default=1.0, help="Lower is safer, higher is more random")
     parser.add_argument("--top_k", type=int)
     parser.add_argument("--top_p", type=float, default=0.95)
     parser.add_argument("--max_len", type=int, help="Token limit (default: the model's maximum)")

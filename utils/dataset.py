@@ -19,8 +19,8 @@ from tqdm import tqdm
 from utils.metadata import parse_filename
 from utils.tokenizer import MidiTokenizer, detect_key
 
-# gen1.mid, gen2.mid, ... look like this model's own output. Training on it feeds its mistakes back in.
-DEFAULT_EXCLUDE = r"^gen[ _-]?\d+\.midi?$"
+# gen1.mid, gen_2.mid, ... are this model's own output. Training on it feeds its mistakes back in.
+DEFAULT_EXCLUDE = r"^gen[ _-]?\d+\b"
 MIN_NOTES = 8
 
 

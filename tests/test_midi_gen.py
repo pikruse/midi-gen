@@ -100,6 +100,7 @@ def test_loads_every_track_and_subfolder_and_skips_bad_files(tmp_path):
     write_midi(tmp_path / "a" / "b" / "UPPER 141 pk.MID", make_track(melody(2)))
     write_midi(tmp_path / "copy.midi", make_track(melody(2, low=65)))           # same song in another key
     write_midi(tmp_path / "gen3.mid", make_track(melody(3)))                    # model output
+    write_midi(tmp_path / "gen_0 [glo] 150.mid", make_track(melody(6)))
     write_midi(tmp_path / "waltz.mid", make_track(melody(4)), time_signature=(3, 4))
     write_midi(tmp_path / "._ghost.mid", make_track(melody(5)))                 # macOS sidecar
     (tmp_path / "broken.mid").write_bytes(b"not a midi")
@@ -109,7 +110,7 @@ def test_loads_every_track_and_subfolder_and_skips_bad_files(tmp_path):
     multi = next(s for s in songs if "multi" in s.name)
     pitches = MidiTokenizer().pitches(multi.ids)
     assert len(pitches) == 64 + 2 and 38 in pitches  # both melodic tracks, no drums
-    assert len(load_songs([str(tmp_path)], tracks="split", exclude="")) == 3  # the 2-note bass is too short alone
+    assert len(load_songs([str(tmp_path)], tracks="split", exclude="")) == 4  # the 2-note bass is too short alone
 
 
 def test_fl_default_tempo_is_not_trusted(tmp_path):

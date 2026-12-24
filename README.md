@@ -36,7 +36,7 @@ python scripts/generate.py -n 8 --key D#m --bpm 176 --style digicore --producer 
 python scripts/generate.py -n 8 --prompt my_loop.mid --prompt_bars 2   # keep 2 bars, write the rest
 ```
 
-`--bars` sets the exact length (default 8). `--temperature` defaults to 0.8. Raise it for stranger ideas, which also repeat less from bar to bar.
+`--bars` sets the exact length (default 8). At the default `--temperature 1.0`, loops repeat bars about as often as the training songs do. Lower values repeat more and take fewer risks.
 
 ## Filenames are labels
 
@@ -45,11 +45,25 @@ python scripts/generate.py -n 8 --prompt my_loop.mid --prompt_bars 2   # keep 2 
 - Styles go in `[brackets]` or `(parentheses)`, separated by commas. A style needs at least 5 songs to count.
 - Add new producers to `PRODUCERS` in `utils/metadata.py`.
 - Key is worked out from the notes, not the name.
-- `gen1.mid`, `gen2.mid` and so on are skipped, because they look like this model's own output. Change that with `--exclude`.
+- `gen1.mid`, `gen2.mid` and so on are skipped, because that's what `generate.py` calls its output. Keep that prefix on anything you export, or change the rule with `--exclude`.
 
-## Pretrain, then fine-tune
+## Results
 
-A few hundred songs isn't much, so it helps to learn general music from a large set first.
+Pitch loss on held-out songs (lower is better, and picking keys at random scores about 4.5). Scores cover each song's first 512 tokens, about 8 bars. The new runs used 537 training songs.
+
+| Model | 45 held-out songs | The 15 the original model never saw |
+|---|---|---|
+| Original (Nov 2025) | n/a | 5.37 |
+| New data loading and splits, no transposition, 20 epochs | 3.22 | 3.16 |
+| + transposition, 30 epochs | 3.09 | 2.97 |
+| + musical time, full-length songs, 40 epochs | **1.73** | **1.42** |
+| Same, pretrained on 327 pop songs first | 1.87 | 1.57 |
+
+## Pretraining (optional)
+
+Pretraining on 327 POP909 songs gave a faster start but a slightly worse result, so train on your own songs first.
+A much larger set might still help. That part is untested.
+
 [PDMX](https://zenodo.org/records/15571083) has over 220,000 public-domain scores and its authors describe it as usable commercially.
 Download `mid.tar.gz` (214 MB) and `subset_paths.tar.gz` (29 MB) and unpack both into `data/pdmx`.
 
@@ -63,7 +77,7 @@ python scripts/train.py --data_path data/pdmx.npz --out_dir checkpoints/pretrain
   --d_model 512 --n_heads 8 --n_layers 8 --batch_size 32 --lr 3e-4 --max_steps 100000 --eval_every 2000
 
 # 3. Fine-tune on your own songs
-python scripts/train.py --init_from checkpoints/pretrain/model_best.pt --lr 1e-4 \
+python scripts/train.py --init_from checkpoints/pretrain/model_best.pt --lr 1e-4 --out_dir checkpoints/tuned \
   --data_path data/input "$HOME/Library/CloudStorage/Dropbox/@prod_pk all beats, loops"
 ```
 

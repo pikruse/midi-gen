@@ -203,7 +203,7 @@ if __name__ == "__main__":
     run.add_argument("--epochs", type=int, default=100)
     run.add_argument("--max_steps", type=int, help="Train for this many steps instead of --epochs")
     run.add_argument("--batch_size", type=int, default=8)
-    run.add_argument("--lr", type=float, default=1e-3)
+    run.add_argument("--lr", type=float, default=5e-4)
     run.add_argument("--eval_every", type=int, help="Steps between held-out checks (default: once per epoch)")
     run.add_argument("--patience", type=int, default=15, help="Stop after this many checks without improvement (0 = never)")
     run.add_argument("--snapshot_every", type=int, default=10, help="Keep an extra checkpoint every N checks (0 = off)")
