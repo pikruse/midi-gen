@@ -1,248 +1,219 @@
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader
-from torch.optim import AdamW
-from torch.optim.lr_scheduler import CosineAnnealingLR
+import argparse
+import math
+import random
 import sys
+import time
+from contextlib import nullcontext
 from pathlib import Path
-from tqdm import tqdm
-import wandb
 
-# Add parent directory to path
-sys.path.append(str(Path(__file__).parent.parent))
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
 
-from utils.dataset import MidiDataset, collate_fn, get_tokenizer
-from model.model import MidiTransformer
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(PROJECT_ROOT))
+
+from model.model import MidiTransformer, ModelConfig
+from utils.checkpoint import load_model, load_pretrained, read_checkpoint, save_checkpoint
+from utils.dataset import (DEFAULT_EXCLUDE, BucketBatchSampler, MidiDataset, collate_fn, common_values, load_songs,
+                           split_songs)
+from utils.tokenizer import MidiTokenizer
 
 
-def train(
-    data_path: str = "../data/input/",
-    epochs: int = 100,
-    batch_size: int = 8,
-    lr: float = 1e-4,
-    d_model: int = 256,
-    n_heads: int = 4,
-    n_layers: int = 4,
-    d_ff: int = 1024,
-    max_seq_len: int = 1024,
-    dropout: float = 0.1,
-    device: str = "auto",
-    wandb_project: str = "midi-gen",
-    wandb_entity: str = "pikruse-personal",
-    wandb_run_name: str = None,
-    use_wandb: bool = True,
-    early_stop_patience: int = 10,
-):
-    """
-    Train the MIDI transformer model.
-    """
-    # Set device
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
-    device = torch.device(device)
-    print(f"Using device: {device}")
-    
-    # Initialize wandb
-    config = {
-        "epochs": epochs,
-        "batch_size": batch_size,
-        "learning_rate": lr,
-        "d_model": d_model,
-        "n_heads": n_heads,
-        "n_layers": n_layers,
-        "d_ff": d_ff,
-        "max_seq_len": max_seq_len,
-        "dropout": dropout,
-        "device": str(device),
-    }
-    
-    if use_wandb:
-        wandb.init(
-            project=wandb_project,
-            entity=wandb_entity,
-            name=wandb_run_name,
-            config=config,
-        )
-    
-    # Create dataset and dataloader
-    print("Loading dataset...")
-    dataset = MidiDataset(data_path=data_path, max_seq_len=max_seq_len)
-    dataloader = DataLoader(
-        dataset, 
-        batch_size=batch_size, 
-        shuffle=True, 
-        collate_fn=collate_fn,
-        num_workers=0,
-    )
-    print(f"Dataset size: {len(dataset)} MIDI files")
-    print(f"Vocab size: {dataset.vocab_size}")
-    
-    if use_wandb:
-        wandb.config.update({"dataset_size": len(dataset), "vocab_size": dataset.vocab_size})
-    
-    # Create model
-    model = MidiTransformer(
-        vocab_size=dataset.vocab_size,
-        d_model=d_model,
-        n_heads=n_heads,
-        n_layers=n_layers,
-        d_ff=d_ff,
-        max_seq_len=max_seq_len,
-        dropout=dropout,
-        pad_id=dataset.pad_id,
-    ).to(device)
-    
-    # Count parameters
-    n_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"Model parameters: {n_params:,}")
-    
-    if use_wandb:
-        wandb.config.update({"n_params": n_params})
-        wandb.watch(model, log="all", log_freq=100)  # Log gradients and parameters
-    
-    # Loss function (ignore padding tokens)
-    criterion = nn.CrossEntropyLoss(ignore_index=dataset.pad_id)
-    
-    # Optimizer and scheduler
-    optimizer = AdamW(model.parameters(), lr=lr, weight_decay=0.01)
-    scheduler = CosineAnnealingLR(optimizer, T_max=epochs)
-    
-    # Training loop
-    print("\nStarting training...")
+def pick_device(name: str = "auto") -> torch.device:
+    if name == "auto":
+        name = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    return torch.device(name)
+
+
+@torch.no_grad()
+def evaluate(model, loader, device, is_pitch) -> dict:
+    """Loss per token on held-out songs, overall and for pitches alone."""
+    model.eval()
+    total = count = pitch_total = pitch_count = 0
+    for inputs, targets in loader:
+        inputs, targets = inputs.to(device), targets.to(device)
+        losses = F.cross_entropy(model(inputs).float().transpose(1, 2), targets, ignore_index=0, reduction="none")
+        pitch = is_pitch[targets]
+        total, count = total + losses.sum().item(), count + (targets != 0).sum().item()
+        pitch_total, pitch_count = pitch_total + losses[pitch].sum().item(), pitch_count + pitch.sum().item()
     model.train()
-    global_step = 0
-    best_loss = float('inf')
-    epochs_without_improvement = 0
-    
-    for epoch in range(1, epochs + 1):
-        total_loss = 0
-        
-        progress_bar = tqdm(dataloader, desc=f"Epoch {epoch}/{epochs}")
-        for batch_idx, (inputs, targets) in enumerate(progress_bar):
-            inputs = inputs.to(device)
-            targets = targets.to(device)
-            
-            # Forward pass
-            logits = model(inputs)
-            
-            # Reshape for loss: (batch * seq_len, vocab_size) vs (batch * seq_len)
-            loss = criterion(
-                logits.reshape(-1, logits.size(-1)),
-                targets.reshape(-1)
-            )
-            
-            # Backward pass
-            optimizer.zero_grad()
+    return {"val/loss": total / count, "val/pitch_loss": pitch_total / pitch_count}
+
+
+def make_optimizer(model: MidiTransformer, lr: float) -> torch.optim.AdamW:
+    """Weight decay on the weight matrices only, not on embeddings, norms or biases."""
+    decay = [p for n, p in model.named_parameters() if p.dim() > 1 and n != "embedding.weight"]
+    rest = [p for n, p in model.named_parameters() if p.dim() <= 1 or n == "embedding.weight"]
+    return torch.optim.AdamW([{"params": decay, "weight_decay": 0.05}, {"params": rest, "weight_decay": 0.0}],
+                             lr=lr, betas=(0.9, 0.95))
+
+
+def train(args):
+    device = pick_device(args.device)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    print(f"Using device: {device}")
+
+    # Data
+    songs = load_songs(args.data_path, tracks=args.tracks, exclude=args.exclude)
+    train_songs, val_songs = split_songs(songs, args.val_percent)
+    if not train_songs or not val_songs:
+        raise SystemExit(f"Need songs on both sides of the split, got {len(train_songs)} train and {len(val_songs)} held out.")
+    print(f"Training on {len(train_songs)} songs, holding out {len(val_songs)}")
+
+    # Model
+    resumed = read_checkpoint(args.resume) if args.resume else None
+    if resumed:
+        model, tokenizer = load_model(resumed)
+        model.config.dropout = args.dropout
+    else:
+        tokenizer = MidiTokenizer(common_values(train_songs, "styles", args.min_songs_per_tag),
+                                  common_values(train_songs, "producers", args.min_songs_per_tag))
+        if args.init_from:
+            model = load_pretrained(read_checkpoint(args.init_from), tokenizer, args.dropout)
+            print(f"Starting from pretrained {args.init_from}")
+        else:
+            model = MidiTransformer(ModelConfig(
+                vocab_size=len(tokenizer), d_model=args.d_model, n_heads=args.n_heads, n_layers=args.n_layers,
+                d_ff=4 * args.d_model, max_seq_len=args.max_seq_len, dropout=args.dropout))
+    model.to(device).train()
+    n_params = sum(p.numel() for p in model.parameters())
+    print(f"Model parameters: {n_params:,} | vocab: {len(tokenizer)}")
+    print(f"Styles: {', '.join(tokenizer.styles) or 'none'} | producers: {', '.join(tokenizer.producers) or 'none'}")
+
+    seq_len = model.config.max_seq_len
+    train_data = MidiDataset(train_songs, tokenizer, seq_len, transpose=args.transpose)
+    val_data = MidiDataset(val_songs, tokenizer, seq_len, train=False)
+    train_loader = DataLoader(train_data, batch_sampler=BucketBatchSampler(train_data.lengths, args.batch_size),
+                              collate_fn=collate_fn)
+    val_loader = DataLoader(val_data, batch_size=args.batch_size, collate_fn=collate_fn)
+    is_pitch = torch.tensor(tokenizer.is_pitch, device=device)
+
+    # Schedule: short warmup, then cosine decay to 5% of the peak rate
+    total_steps = args.max_steps or args.epochs * len(train_loader)
+    eval_every = args.eval_every or len(train_loader)
+    warmup = min(200, max(1, total_steps // 10))
+    optimizer = make_optimizer(model, args.lr)
+
+    def lr_at(step: int) -> float:
+        if step < warmup:
+            return args.lr * (step + 1) / warmup
+        progress = min(1.0, (step - warmup) / max(1, total_steps - warmup))
+        return args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * progress)))
+
+    step, evals, best_loss, stale = 0, 0, float("inf"), 0
+    if resumed:
+        optimizer.load_state_dict(resumed["optimizer"])
+        step, evals, best_loss, stale = (resumed[k] for k in ("step", "evals", "best_loss", "stale"))
+        random.seed(args.seed + step)
+        torch.manual_seed(args.seed + step)
+        print(f"Resuming at step {step}")
+
+    wandb = None
+    if not args.no_wandb:
+        import wandb
+        wandb.init(project=args.wandb_project, entity=args.wandb_entity, name=args.wandb_run_name,
+                   config={**vars(args), **model.config.to_dict(), "n_params": n_params,
+                           "n_train_songs": len(train_songs), "n_val_songs": len(val_songs)})
+
+    autocast = nullcontext()
+    if device.type == "cuda" or (device.type == "cpu" and args.cpu_bf16):
+        autocast = torch.autocast(device.type, dtype=torch.bfloat16)
+
+    out_dir = Path(args.out_dir)
+    print(f"\nTraining for {total_steps} steps, checking held-out songs every {eval_every}\n")
+    running, seen, started, done = 0.0, 0, time.time(), step >= total_steps
+    while not done:
+        for inputs, targets in train_loader:
+            for group in optimizer.param_groups:
+                group["lr"] = lr_at(step)
+            inputs, targets = inputs.to(device), targets.to(device)
+            with autocast:
+                logits = model(inputs)
+            loss = F.cross_entropy(logits.float().flatten(0, 1), targets.flatten(), ignore_index=0)
+
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
-            
-            total_loss += loss.item()
-            global_step += 1
-            progress_bar.set_postfix({"loss": f"{loss.item():.4f}"})
-            
-            # Log batch metrics to wandb
-            if use_wandb:
-                wandb.log({
-                    "train/batch_loss": loss.item(),
-                    "train/learning_rate": scheduler.get_last_lr()[0],
-                    "global_step": global_step,
-                })
-        
-        # Update learning rate
-        scheduler.step()
-        
-        avg_loss = total_loss / len(dataloader)
-        print(f"Epoch {epoch} | Avg Loss: {avg_loss:.4f} | LR: {scheduler.get_last_lr()[0]:.6f}")
-        
-        # Log epoch metrics to wandb
-        if use_wandb:
-            wandb.log({
-                "train/epoch_loss": avg_loss,
-                "train/epoch": epoch,
-                "train/best_loss": best_loss if best_loss != float('inf') else avg_loss,
-            })
-        
-        # Save checkpoint only if loss improved
-        if avg_loss < best_loss:
-            best_loss = avg_loss
-            epochs_without_improvement = 0
-            
-            checkpoint_path = Path(__file__).parent.parent / "checkpoints" / "model_best.pt"
-            checkpoint_path.parent.mkdir(exist_ok=True)
-            torch.save({
-                'epoch': epoch,
-                'model_state_dict': model.state_dict(),
-                'optimizer_state_dict': optimizer.state_dict(),
-                'loss': avg_loss,
-            }, checkpoint_path)
-            print(f"New best loss: {avg_loss:.4f} - Saved checkpoint: {checkpoint_path}")
-            
-            # Log model checkpoint to wandb
-            if use_wandb:
-                wandb.save(str(checkpoint_path))
-        else:
-            epochs_without_improvement += 1
-            print(f"No improvement for {epochs_without_improvement} epoch(s) (best: {best_loss:.4f})")
-        
-        # Early stopping check
-        if early_stop_patience > 0 and epochs_without_improvement >= early_stop_patience:
-            print(f"\nEarly stopping triggered after {epoch} epochs (no improvement for {early_stop_patience} epochs)")
-            break
-    
-    # Save final model
-    final_path = Path(__file__).parent.parent / "checkpoints" / "model_final.pt"
-    torch.save({
-        'epoch': epochs,
-        'model_state_dict': model.state_dict(),
-        'optimizer_state_dict': optimizer.state_dict(),
-        'loss': avg_loss,
-    }, final_path)
-    print(f"Training complete! Saved final model: {final_path}")
-    
-    if use_wandb:
-        wandb.save(str(final_path))
+            step += 1
+            running, seen = running + loss.item(), seen + 1
+            done = step >= total_steps
+
+            if step % eval_every and not done:
+                continue
+
+            evals += 1
+            metrics = {"train/loss": running / seen, **evaluate(model, val_loader, device, is_pitch),
+                       "train/learning_rate": lr_at(step - 1), "epoch": step / len(train_loader)}
+            running, seen = 0.0, 0
+            improved = metrics["val/loss"] < best_loss
+            best_loss, stale = (metrics["val/loss"], 0) if improved else (best_loss, stale + 1)
+            print(f"epoch {metrics['epoch']:6.1f} | step {step:6d} | train {metrics['train/loss']:.3f} | "
+                  f"held-out {metrics['val/loss']:.3f} (pitch {metrics['val/pitch_loss']:.3f}) | "
+                  f"{(time.time() - started) / 60:.1f} min{'  <- best' if improved else ''}", flush=True)
+            if wandb:
+                wandb.log({**metrics, "val/best_loss": best_loss}, step=step)
+
+            state = dict(optimizer=optimizer.state_dict(), step=step, evals=evals, best_loss=best_loss, stale=stale,
+                         metrics=metrics, args=vars(args))
+            save_checkpoint(out_dir / "model_last.pt", model, tokenizer, **state)
+            if improved:
+                save_checkpoint(out_dir / "model_best.pt", model, tokenizer, metrics=metrics)
+            if args.snapshot_every and evals % args.snapshot_every == 0:
+                save_checkpoint(out_dir / f"model_step{step}.pt", model, tokenizer, metrics=metrics)
+            if args.patience and stale >= args.patience:
+                print(f"\nStopping: no better on held-out songs for {args.patience} checks")
+                done = True
+            if done:
+                break
+
+    print(f"\nDone. Best held-out loss {best_loss:.3f}. Checkpoints are in {out_dir}")
+    if wandb:
         wandb.finish()
-    
-    return model
 
 
 if __name__ == "__main__":
-    import argparse
-    
-    # Get the project root directory (parent of scripts/)
-    project_root = Path(__file__).parent.parent
-    default_data_path = str(project_root / "data" / "input")
-    
-    parser = argparse.ArgumentParser(description="Train MIDI Transformer")
-    parser.add_argument("--data_path", type=str, default=default_data_path)
-    parser.add_argument("--epochs", type=int, default=100)
-    parser.add_argument("--batch_size", type=int, default=8)
-    parser.add_argument("--lr", type=float, default=1e-3)
-    parser.add_argument("--d_model", type=int, default=256)
-    parser.add_argument("--n_heads", type=int, default=4)
-    parser.add_argument("--n_layers", type=int, default=4)
-    parser.add_argument("--device", type=str, default="auto")
-    parser.add_argument("--wandb_project", type=str, default="midi-gen")
-    parser.add_argument("--wandb_entity", type=str, default="pikruse-personal", help="Wandb entity (your username for personal projects)")
-    parser.add_argument("--wandb_run_name", type=str, default=None)
-    parser.add_argument("--no_wandb", action="store_true", help="Disable wandb logging")
-    parser.add_argument("--early_stop_patience", type=int, default=10, help="Early stop after N epochs without improvement (0 to disable)")
-    
-    args = parser.parse_args()
-    
-    train(
-        data_path=args.data_path,
-        epochs=args.epochs,
-        batch_size=args.batch_size,
-        lr=args.lr,
-        d_model=args.d_model,
-        n_heads=args.n_heads,
-        n_layers=args.n_layers,
-        device=args.device,
-        wandb_project=args.wandb_project,
-        wandb_entity=args.wandb_entity,
-        wandb_run_name=args.wandb_run_name,
-        use_wandb=not args.no_wandb,
-        early_stop_patience=args.early_stop_patience,
-    )
+    parser = argparse.ArgumentParser(description="Train the MIDI transformer",
+                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    data = parser.add_argument_group("data")
+    data.add_argument("--data_path", nargs="+", default=[str(PROJECT_ROOT / "data" / "input")],
+                      help="Folders (searched recursively), MIDI files, or .npz files from prepare.py")
+    data.add_argument("--tracks", choices=["merge", "split"], default="merge",
+                      help="merge: a file's melodic tracks become one song. split: each track is its own song")
+    data.add_argument("--exclude", default=DEFAULT_EXCLUDE, help="Skip filenames matching this regex")
+    data.add_argument("--val_percent", type=float, default=10, help="Percent of songs to hold out")
+    data.add_argument("--transpose", type=int, default=6, help="Shift each song by up to this many semitones (0 = off)")
+    data.add_argument("--min_songs_per_tag", type=int, default=5, help="Ignore styles and producers rarer than this")
+
+    model = parser.add_argument_group("model")
+    model.add_argument("--d_model", type=int, default=256)
+    model.add_argument("--n_heads", type=int, default=4)
+    model.add_argument("--n_layers", type=int, default=4)
+    model.add_argument("--max_seq_len", type=int, default=1024)
+    model.add_argument("--dropout", type=float, default=0.1)
+
+    run = parser.add_argument_group("training")
+    run.add_argument("--init_from", help="Fine-tune this pretrained checkpoint (its model size wins over --d_model etc.)")
+    run.add_argument("--resume", help="Continue a run from its model_last.pt")
+    run.add_argument("--epochs", type=int, default=100)
+    run.add_argument("--max_steps", type=int, help="Train for this many steps instead of --epochs")
+    run.add_argument("--batch_size", type=int, default=8)
+    run.add_argument("--lr", type=float, default=1e-3)
+    run.add_argument("--eval_every", type=int, help="Steps between held-out checks (default: once per epoch)")
+    run.add_argument("--patience", type=int, default=15, help="Stop after this many checks without improvement (0 = never)")
+    run.add_argument("--snapshot_every", type=int, default=10, help="Keep an extra checkpoint every N checks (0 = off)")
+    run.add_argument("--out_dir", default=str(PROJECT_ROOT / "checkpoints"))
+    run.add_argument("--device", default="auto")
+    run.add_argument("--cpu_bf16", action="store_true", help="Use bfloat16 on CPUs that support it")
+    run.add_argument("--seed", type=int, default=0)
+
+    log = parser.add_argument_group("logging")
+    log.add_argument("--no_wandb", action="store_true")
+    log.add_argument("--wandb_project", default="midi-gen")
+    log.add_argument("--wandb_entity", default="pikruse-personal")
+    log.add_argument("--wandb_run_name")
+    train(parser.parse_args())

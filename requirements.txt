@@ -1,0 +1,9 @@
+torch>=2.5
+numpy
+tqdm
+wandb
+pytest
+# These define the token vocabulary, so checkpoints depend on them. Retrain if you change them.
+miditok==3.0.6.post1
+symusic==0.5.9
+tokenizers==0.22.1

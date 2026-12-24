@@ -1,150 +1,94 @@
-import torch
+import argparse
 import sys
 from pathlib import Path
-from typing import List, Tuple
 
-# Add parent directory to path
-sys.path.append(str(Path(__file__).parent.parent))
+import symusic
+import torch
 
-from utils.dataset import get_tokenizer
-from model.model import MidiTransformer
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.append(str(PROJECT_ROOT))
+
+from scripts.train import pick_device
+from utils.checkpoint import load_model, read_checkpoint
+from utils.dataset import load_file
+from utils.tokenizer import KEYS, parse_key
 
 
-def generate_midi(
-    checkpoint_path: str,
-    output_path: str = "data/output/generated.mid",
-    num_samples: int = 1,
-    max_len: int = 512,
-    temperature: float = 1.0,
-    top_k: int = None,
-    top_p: float = None,
-    device: str = "auto",
-) -> List[Tuple[List[int], object]]:
-    """
-    Generate MIDI file(s) using a trained model.
-    
-    Args:
-        checkpoint_path: Path to model checkpoint
-        output_path: Path to save generated MIDI file(s). For multiple samples,
-                     files are named with suffix _0, _1, etc.
-        num_samples: Number of MIDI files to generate in parallel
-        max_len: Maximum number of tokens to generate
-        temperature: Sampling temperature (higher = more random)
-        top_k: If set, only sample from top-k tokens
-        top_p: If set, use nucleus sampling
-        device: Device to run on
-        
-    Returns:
-        List of (token_ids, midi_object) tuples
-    """
-    # Set device
-    if device == "auto":
-        device = "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
-    device = torch.device(device)
-    print(f"Using device: {device}")
-    
-    # Load tokenizer
-    tokenizer = get_tokenizer()
-    vocab_size = len(tokenizer.vocab)
-    bos_id = tokenizer.vocab["BOS_None"]
-    eos_id = tokenizer.vocab["EOS_None"]
-    
-    # Load model
-    print(f"Loading checkpoint: {checkpoint_path}")
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    
-    model = MidiTransformer(
-        vocab_size=vocab_size,
-        d_model=256,  # Should match training config
-        n_heads=4,
-        n_layers=4,
-        d_ff=1024,
-        max_seq_len=1024,
-        dropout=0.0,  # No dropout during inference
-        pad_id=0,
-    ).to(device)
-    
-    model.load_state_dict(checkpoint['model_state_dict'])
-    model.eval()
-    
-    print(f"Generating {num_samples} sample(s) (max_len={max_len}, temp={temperature}, top_k={top_k}, top_p={top_p})...")
-    
-    # Generate tokens (batch)
-    generated_batch = model.generate(
-        bos_id=bos_id,
-        eos_id=eos_id,
-        max_len=max_len,
-        temperature=temperature,
-        top_k=top_k,
-        top_p=top_p,
-        device=device,
-        batch_size=num_samples,
-    )
-    
-    results = []
-    output_path = Path(output_path)
-    output_path.parent.mkdir(exist_ok=True)
-    
-    for i in range(num_samples):
-        # Get this sample's tokens
-        generated_ids = generated_batch[i].tolist()
-        
-        # Remove BOS and EOS tokens for decoding
-        if generated_ids[0] == bos_id:
-            generated_ids = generated_ids[1:]
-        # Remove EOS and everything after
-        if eos_id in generated_ids:
-            eos_idx = generated_ids.index(eos_id)
-            generated_ids = generated_ids[:eos_idx]
-        
-        print(f"Sample {i+1}: Generated {len(generated_ids)} tokens")
-        
-        # Filter out any invalid token IDs (outside vocab range)
-        valid_ids = [id for id in generated_ids if 0 <= id < vocab_size]
-        if len(valid_ids) != len(generated_ids):
-            print(f"  Warning: Filtered out {len(generated_ids) - len(valid_ids)} invalid tokens")
-            generated_ids = valid_ids
-        
-        # Decode tokens to MIDI (wrap in list for batch dimension)
-        midi = tokenizer.decode([generated_ids])
-        
-        # Determine output filename
-        if num_samples == 1:
-            sample_path = output_path
-        else:
-            sample_path = output_path.parent / f"{output_path.stem}_{i}{output_path.suffix}"
-        
-        # Save MIDI file
-        midi.dump_midi(sample_path)
-        print(f"  Saved to: {sample_path}")
-        
-        results.append((generated_ids, midi))
-    
-    return results
+def trim(score: symusic.Score, bars: int) -> symusic.Score:
+    """Cut notes at the end of the last bar so the MIDI loops cleanly."""
+    end = bars * 4 * score.ticks_per_quarter
+    for track in score.tracks:
+        for note in track.notes:
+            note.duration = min(note.duration, end - note.time)
+    return score
+
+
+def generate_midi(args):
+    device = pick_device(args.device)
+    if args.seed is not None:
+        torch.manual_seed(args.seed)
+    model, tokenizer = load_model(read_checkpoint(args.checkpoint))
+    model.to(device).eval()
+
+    unknown = [s for s in args.style if s not in tokenizer.styles] + [
+        p for p in args.producer if p not in tokenizer.producers]
+    if unknown:
+        raise SystemExit(f"This model doesn't know: {', '.join(unknown)}\n"
+                         f"Styles: {', '.join(tokenizer.styles)}\nProducers: {', '.join(tokenizer.producers)}")
+
+    bpm, key = args.bpm, parse_key(args.key) if args.key else None
+    music = []
+    if args.prompt:
+        songs, problem = load_file((str(Path(args.prompt).expanduser()), "merge"))
+        if problem:
+            raise SystemExit(f"Can't start from {args.prompt}: {problem}")
+        song = songs[0]
+        starts = (song.ids == tokenizer.bar_id).nonzero()[0]
+        ids = song.ids[:starts[args.prompt_bars]] if len(starts) > args.prompt_bars else song.ids
+        if key is None:
+            key = song.key
+        shift = (key - song.key + 6) % 12 - 6  # move the prompt into the requested key by the shortest route
+        music, bpm = tokenizer.transpose(ids, shift).tolist(), bpm or song.bpm
+
+    prompt = [tokenizer.bos_id] + tokenizer.control_ids(args.producer, args.style, bpm, key) + music
+    tokens = model.generate(
+        torch.tensor([prompt] * args.num_samples, device=device),
+        allowed_next=torch.tensor(tokenizer.allowed_next(), device=device),
+        eos_id=tokenizer.eos_id, bar_id=tokenizer.bar_id, bars=args.bars or None,
+        max_len=args.max_len, temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
+    ).tolist()
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    for i, ids in enumerate(tokens):
+        score = tokenizer.decode(ids, bpm=bpm)
+        if args.bars:
+            score = trim(score, args.bars)
+        path = output if args.num_samples == 1 else output.with_name(f"{output.stem}_{i}{output.suffix}")
+        score.dump_midi(path)
+        n_bars = ids.count(tokenizer.bar_id)
+        cut = "" if ids[-1] == tokenizer.eos_id else f" (hit the {len(ids)}-token limit before finishing)"
+        print(f"{path}: {sum(len(t.notes) for t in score.tracks)} notes, {n_bars} bars"
+              + (f", {KEYS[key]}" if key is not None else "") + cut)
 
 
 if __name__ == "__main__":
-    import argparse
-    
-    parser = argparse.ArgumentParser(description="Generate MIDI with trained model")
-    parser.add_argument("--checkpoint", type=str, required=True, help="Path to model checkpoint")
-    parser.add_argument("--output", type=str, default="data/output/generated.mid")
-    parser.add_argument("--num_samples", "-n", type=int, default=1, help="Number of samples to generate")
-    parser.add_argument("--max_len", type=int, default=512)
-    parser.add_argument("--temperature", type=float, default=1.0)
-    parser.add_argument("--top_k", type=int, default=None)
-    parser.add_argument("--top_p", type=float, default=None)
-    parser.add_argument("--device", type=str, default="auto")
-    
-    args = parser.parse_args()
-    
-    generate_midi(
-        checkpoint_path=args.checkpoint,
-        output_path=args.output,
-        num_samples=args.num_samples,
-        max_len=args.max_len,
-        temperature=args.temperature,
-        top_k=args.top_k,
-        top_p=args.top_p,
-        device=args.device,
-    )
+    parser = argparse.ArgumentParser(description="Generate MIDI with a trained model",
+                                     formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    parser.add_argument("--checkpoint", default=str(PROJECT_ROOT / "checkpoints" / "model_best.pt"))
+    parser.add_argument("--output", default=str(PROJECT_ROOT / "data" / "output" / "sample.mid"))
+    parser.add_argument("--num_samples", "-n", type=int, default=1)
+    parser.add_argument("--bars", type=int, default=8, help="Exact length in bars (0 = let the model decide)")
+    parser.add_argument("--key", help="Like Cm, F#m or Eb")
+    parser.add_argument("--bpm", type=float)
+    parser.add_argument("--style", nargs="*", default=[])
+    parser.add_argument("--producer", nargs="*", default=[])
+    parser.add_argument("--prompt", help="MIDI file to continue")
+    parser.add_argument("--prompt_bars", type=int, default=2, help="How many bars of the prompt to keep")
+    parser.add_argument("--temperature", type=float, default=1.0, help="Lower is safer, higher is more random")
+    parser.add_argument("--top_k", type=int)
+    parser.add_argument("--top_p", type=float, default=0.95)
+    parser.add_argument("--max_len", type=int, help="Token limit (default: the model's maximum)")
+    parser.add_argument("--seed", type=int)
+    parser.add_argument("--device", default="auto")
+    generate_midi(parser.parse_args())

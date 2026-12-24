@@ -1,220 +1,164 @@
+from dataclasses import asdict, dataclass
+from typing import List, Optional, Tuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import math
-from typing import Optional
 
 
-class PositionalEncoding(nn.Module):
-    """Sinusoidal positional encoding."""
-    
-    def __init__(self, d_model: int, max_len: int = 2048, dropout: float = 0.1):
+@dataclass
+class ModelConfig:
+    vocab_size: int
+    d_model: int = 256
+    n_heads: int = 4
+    n_layers: int = 4
+    d_ff: int = 1024
+    max_seq_len: int = 1024
+    dropout: float = 0.1
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """Apply rotary position encoding to (batch, heads, seq, head_dim)."""
+    a, b = x.chunk(2, dim=-1)
+    return torch.cat([a * cos - b * sin, b * cos + a * sin], dim=-1)
+
+
+class Block(nn.Module):
+    """Pre-norm transformer block with causal self-attention."""
+
+    def __init__(self, config: ModelConfig):
         super().__init__()
-        self.dropout = nn.Dropout(p=dropout)
-        
-        # Create positional encoding matrix
-        pe = torch.zeros(max_len, d_model)
-        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
-        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
-        
-        pe[:, 0::2] = torch.sin(position * div_term)
-        pe[:, 1::2] = torch.cos(position * div_term)
-        pe = pe.unsqueeze(0)  # (1, max_len, d_model)
-        
-        self.register_buffer('pe', pe)
-    
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """
-        Args:
-            x: (batch_size, seq_len, d_model)
-        """
-        x = x + self.pe[:, :x.size(1), :]
-        return self.dropout(x)
+        self.n_heads, self.dropout = config.n_heads, config.dropout
+        self.norm1 = nn.LayerNorm(config.d_model)
+        self.qkv = nn.Linear(config.d_model, 3 * config.d_model, bias=False)
+        self.proj = nn.Linear(config.d_model, config.d_model, bias=False)
+        self.norm2 = nn.LayerNorm(config.d_model)
+        self.mlp = nn.Sequential(
+            nn.Linear(config.d_model, config.d_ff),
+            nn.GELU(),
+            nn.Linear(config.d_ff, config.d_model),
+        )
+        self.drop = nn.Dropout(config.dropout)
+
+    def forward(self, x, cos, sin, cache: Optional[Tuple[torch.Tensor, torch.Tensor]] = None):
+        batch, seq, dim = x.shape
+        q, k, v = self.qkv(self.norm1(x)).view(batch, seq, 3, self.n_heads, -1).permute(2, 0, 3, 1, 4)
+        q, k = rotate(q, cos, sin), rotate(k, cos, sin)
+        if cache is not None:
+            k, v = torch.cat([cache[0], k], dim=2), torch.cat([cache[1], v], dim=2)
+        # With a cache we only ever feed one new token, and it may look at everything before it.
+        attn = F.scaled_dot_product_attention(
+            q, k, v, is_causal=cache is None, dropout_p=self.dropout if self.training else 0.0)
+        x = x + self.drop(self.proj(attn.transpose(1, 2).reshape(batch, seq, dim)))
+        x = x + self.drop(self.mlp(self.norm2(x)))
+        return x, (k, v)
 
 
 class MidiTransformer(nn.Module):
-    """
-    Autoregressive Transformer for MIDI generation.
-    Uses decoder-only architecture (like GPT).
-    """
-    
-    def __init__(
-        self,
-        vocab_size: int,
-        d_model: int = 256,
-        n_heads: int = 4,
-        n_layers: int = 4,
-        d_ff: int = 1024,
-        max_seq_len: int = 1024,
-        dropout: float = 0.1,
-        pad_id: int = 0,
-    ):
+    """GPT-style decoder-only transformer for MIDI tokens."""
+
+    def __init__(self, config: ModelConfig):
         super().__init__()
-        
-        self.vocab_size = vocab_size
-        self.d_model = d_model
-        self.pad_id = pad_id
-        
-        # Token embedding
-        self.embedding = nn.Embedding(vocab_size, d_model, padding_idx=pad_id)
-        
-        # Positional encoding
-        self.pos_encoding = PositionalEncoding(d_model, max_seq_len, dropout)
-        
-        # Transformer decoder layers
-        decoder_layer = nn.TransformerDecoderLayer(
-            d_model=d_model,
-            nhead=n_heads,
-            dim_feedforward=d_ff,
-            dropout=dropout,
-            batch_first=True,
-        )
-        self.transformer = nn.TransformerDecoder(decoder_layer, num_layers=n_layers)
-        
-        # Output projection
-        self.fc_out = nn.Linear(d_model, vocab_size)
-        
-        # Initialize weights
-        self._init_weights()
-    
-    def _init_weights(self):
-        """Initialize weights with Xavier uniform."""
-        for p in self.parameters():
-            if p.dim() > 1:
-                nn.init.xavier_uniform_(p)
-    
-    def _generate_causal_mask(self, seq_len: int, device: torch.device) -> torch.Tensor:
-        """Generate causal (autoregressive) attention mask."""
-        mask = torch.triu(torch.ones(seq_len, seq_len, device=device, dtype=torch.bool), diagonal=1)
-        return mask
-    
-    def _generate_padding_mask(self, x: torch.Tensor) -> torch.Tensor:
-        """Generate padding mask from input tensor."""
-        return (x == self.pad_id).bool()
-    
-    def forward(
-        self, 
-        x: torch.Tensor,
-        memory: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
+        self.config = config
+        self.embedding = nn.Embedding(config.vocab_size, config.d_model)
+        self.drop = nn.Dropout(config.dropout)
+        self.blocks = nn.ModuleList(Block(config) for _ in range(config.n_layers))
+        self.norm = nn.LayerNorm(config.d_model)
+
+        head_dim = config.d_model // config.n_heads
+        freqs = 10000.0 ** (-torch.arange(0, head_dim, 2).float() / head_dim)
+        angles = torch.outer(torch.arange(config.max_seq_len).float(), freqs)
+        self.register_buffer("cos", angles.cos(), persistent=False)
+        self.register_buffer("sin", angles.sin(), persistent=False)
+
+        self.apply(self._init_weights)
+        for block in self.blocks:  # keep the residual stream's scale steady as depth grows
+            for layer in (block.proj, block.mlp[2]):
+                nn.init.normal_(layer.weight, std=0.02 / (2 * config.n_layers) ** 0.5)
+
+    @staticmethod
+    def _init_weights(module: nn.Module):
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, std=0.02)
+        if isinstance(module, nn.Linear) and module.bias is not None:
+            nn.init.zeros_(module.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass for training.
-        
         Args:
-            x: Input token IDs (batch_size, seq_len)
-            memory: Optional encoder memory (not used for decoder-only)
-            
+            x: token ids (batch, seq), padded on the right. Causal attention never
+               looks ahead, so padding can't affect real tokens and needs no mask.
         Returns:
-            logits: (batch_size, seq_len, vocab_size)
+            logits (batch, seq, vocab_size)
         """
-        batch_size, seq_len = x.shape
-        device = x.device
-        
-        # Create masks
-        causal_mask = self._generate_causal_mask(seq_len, device)
-        padding_mask = self._generate_padding_mask(x)
-        
-        # Embed tokens and add positional encoding
-        x = self.embedding(x) * math.sqrt(self.d_model)
-        x = self.pos_encoding(x)
-        
-        # For decoder-only, we use x as both input and memory
-        # Create a dummy memory of zeros if not provided
-        if memory is None:
-            memory = torch.zeros(batch_size, 1, self.d_model, device=device)
-        
-        # Pass through transformer decoder
-        x = self.transformer(
-            x, 
-            memory,
-            tgt_mask=causal_mask,
-            tgt_key_padding_mask=padding_mask,
-        )
-        
-        # Project to vocabulary
-        logits = self.fc_out(x)
-        
-        return logits
-    
+        return self._run(x, caches=None)[0]
+
+    def _run(self, x: torch.Tensor, caches: Optional[List]):
+        start = 0 if caches is None else caches[0][0].size(2)
+        cos, sin = self.cos[start:start + x.size(1)], self.sin[start:start + x.size(1)]
+        h = self.drop(self.embedding(x))
+        new_caches = []
+        for i, block in enumerate(self.blocks):
+            h, cache = block(h, cos, sin, None if caches is None else caches[i])
+            new_caches.append(cache)
+        return F.linear(self.norm(h), self.embedding.weight), new_caches  # output shares the embedding weights
+
     @torch.no_grad()
     def generate(
         self,
-        bos_id: int = 1,
-        eos_id: int = 2,
-        max_len: int = 512,
+        prompt: torch.Tensor,
+        allowed_next: torch.Tensor,
+        eos_id: int,
+        bar_id: int,
+        bars: Optional[int] = None,
+        max_len: Optional[int] = None,
         temperature: float = 1.0,
         top_k: Optional[int] = None,
         top_p: Optional[float] = None,
-        device: torch.device = torch.device('cpu'),
-        batch_size: int = 1,
     ) -> torch.Tensor:
         """
-        Autoregressive generation starting from BOS token.
-        
+        Continue a batch of equal-length prompts.
+
         Args:
-            bos_id: Beginning of sequence token ID
-            eos_id: End of sequence token ID
-            max_len: Maximum sequence length to generate
-            temperature: Sampling temperature (higher = more random)
-            top_k: If set, only sample from top-k tokens
-            top_p: If set, use nucleus sampling with this probability mass
-            device: Device to generate on
-            batch_size: Number of sequences to generate in parallel
-            
+            prompt: token ids (batch, seq), starting with BOS
+            allowed_next: bool table [current, next] of legal transitions
+            bars: if set, stop after exactly this many bars (counting any in the prompt)
+            max_len: most tokens to return, prompt included (at most max_seq_len)
         Returns:
-            generated: Generated token IDs (batch_size, seq_len)
+            token ids (batch, seq). Finished sequences are filled with eos_id.
         """
         self.eval()
-        
-        # Start with BOS token for each sequence in batch
-        generated = torch.full((batch_size, 1), bos_id, dtype=torch.long, device=device)
-        
-        # Track which sequences have finished (generated EOS)
-        finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
-        
-        for _ in range(max_len - 1):
-            # Forward pass
-            logits = self.forward(generated)
-            
-            # Get logits for next token (last position)
-            next_logits = logits[:, -1, :] / temperature
-            
-            # Apply top-k filtering
+        max_len = min(max_len or self.config.max_seq_len, self.config.max_seq_len)
+        out, caches, step = prompt, None, prompt
+        n_bars = (prompt == bar_id).sum(dim=1)
+
+        while out.size(1) < max_len:
+            logits, caches = self._run(step, caches)
+            logits = logits[:, -1].float() / temperature
+            logits = logits.masked_fill(~allowed_next[out[:, -1]], float("-inf"))
+            if bars is not None:
+                playing = out[:, -1] != eos_id
+                logits[playing & (n_bars < bars), eos_id] = float("-inf")
+                # Starting one bar too many is how a sequence says the last bar is over.
+                over = playing & (n_bars >= bars)
+                logits[over, eos_id] = torch.logaddexp(logits[over, eos_id], logits[over, bar_id])
+                logits[over, bar_id] = float("-inf")
+
             if top_k is not None:
-                top_k_values = torch.topk(next_logits, top_k, dim=-1)[0]
-                indices_to_remove = next_logits < top_k_values[:, -1, None]
-                next_logits[indices_to_remove] = float('-inf')
-            
-            # Apply top-p (nucleus) filtering
+                kth = logits.topk(min(top_k, logits.size(-1)), dim=-1).values[:, -1:]
+                logits = logits.masked_fill(logits < kth, float("-inf"))
             if top_p is not None:
-                sorted_logits, sorted_indices = torch.sort(next_logits, descending=True, dim=-1)
-                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
-                
-                # Remove tokens with cumulative probability above threshold
-                sorted_indices_to_remove = cumulative_probs > top_p
-                sorted_indices_to_remove[:, 1:] = sorted_indices_to_remove[:, :-1].clone()
-                sorted_indices_to_remove[:, 0] = 0
-                
-                # Scatter back to original indices
-                indices_to_remove = torch.zeros_like(next_logits, dtype=torch.bool)
-                indices_to_remove.scatter_(dim=-1, index=sorted_indices, src=sorted_indices_to_remove)
-                next_logits[indices_to_remove] = float('-inf')
-            
-            # Sample next token
-            probs = F.softmax(next_logits, dim=-1)
-            next_token = torch.multinomial(probs, num_samples=1)
-            
-            # For finished sequences, replace with EOS (or pad)
-            next_token[finished] = eos_id
-            
-            # Append to sequence
-            generated = torch.cat([generated, next_token], dim=1)
-            
-            # Update finished status
-            finished = finished | (next_token.squeeze(-1) == eos_id)
-            
-            # Stop if all sequences have finished
-            if finished.all():
+                ordered, order = logits.sort(dim=-1, descending=True)
+                probs = ordered.softmax(dim=-1)
+                drop = probs.cumsum(dim=-1) - probs > top_p  # always keeps the likeliest token
+                logits = logits.masked_fill(drop.scatter(1, order, drop), float("-inf"))
+
+            step = torch.multinomial(logits.softmax(dim=-1), num_samples=1)
+            out = torch.cat([out, step], dim=1)
+            n_bars += step.squeeze(1) == bar_id
+            if (step == eos_id).all():
                 break
-        
-        return generated
+        return out
