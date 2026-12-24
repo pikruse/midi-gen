@@ -54,7 +54,7 @@ class Block(nn.Module):
 
     def __init__(self, config: ModelConfig):
         super().__init__()
-        self.n_heads, self.dropout = config.n_heads, config.dropout
+        self.n_heads = config.n_heads
         self.norm1 = nn.LayerNorm(config.d_model)
         self.qkv = nn.Linear(config.d_model, 3 * config.d_model, bias=False)
         self.proj = nn.Linear(config.d_model, config.d_model, bias=False)
@@ -73,8 +73,8 @@ class Block(nn.Module):
         if cache is not None:
             k, v = torch.cat([cache[0], k], dim=2), torch.cat([cache[1], v], dim=2)
         # With a cache we only ever feed one new token, and it may look at everything before it.
-        attn = F.scaled_dot_product_attention(
-            q, k, v, is_causal=cache is None, dropout_p=self.dropout if self.training else 0.0)
+        # No dropout here: it would force the slow path, which takes up to 4x longer and twice the memory.
+        attn = F.scaled_dot_product_attention(q, k, v, is_causal=cache is None)
         x = x + self.drop(self.proj(attn.transpose(1, 2).reshape(batch, seq, dim)))
         x = x + self.drop(self.mlp(self.norm2(x)))
         return x, (k, v)

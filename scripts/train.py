@@ -67,8 +67,8 @@ def train(args):
     # Model
     resumed = read_checkpoint(args.resume) if args.resume else None
     if resumed:
+        resumed["model_config"]["dropout"] = args.dropout
         model, tokenizer = load_model(resumed)
-        model.config.dropout = args.dropout
     else:
         tokenizer = MidiTokenizer(common_values(train_songs, "styles", args.min_songs_per_tag),
                                   common_values(train_songs, "producers", args.min_songs_per_tag))
